@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=shelf
+GenericName=Game library
+Comment=Play your games inside the gom sandbox
+Exec=shelf
+Icon=shelf
+Terminal=false
+Categories=Game;
+StartupWMClass=shelf
