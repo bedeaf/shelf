@@ -553,7 +553,9 @@ def gog_installer(path, files, lua=None, gameinfo=None):
         f.write(b"#!/bin/sh\n# Makeself with mojosetup\nexit 0\n" + b"x" * 100)
     with zipfile.ZipFile(path, "a") as z:
         for name, data in files.items():
-            z.writestr(name, data)
+            info = zipfile.ZipInfo(name)
+            info.external_attr = (0o100755 if name.endswith((".x86_64", ".sh")) else 0o100644) << 16
+            z.writestr(info, data)
         if lua is not None:
             z.writestr("scripts/config.lua", lua)
         if gameinfo is not None:
@@ -966,6 +968,65 @@ class AddOns(unittest.TestCase):
         self.assertEqual(sorted(os.listdir(games)), ["Full Game"])
         total = sum(p["size"] for p in parts)
         self.assertTrue(all(t in (0, total) for _d, t in seen) and max(d for d, _t in seen) == total)
+
+    def wrapper(self, name, members):
+        """A tar of MEMBERS ({path in the tar: file}), like items that bundle a game's installers."""
+        src = mkdir(name + "-src")
+        for rel, path in members.items():
+            os.makedirs(os.path.dirname(os.path.join(src, rel)), exist_ok=True)
+            shutil.copy(path, os.path.join(src, rel))
+        tar = os.path.join(TMP, name + ".tar")
+        subprocess.run(["tar", "-C", src, "-cf", tar] + sorted(os.listdir(src)), check=True)
+        return tar
+
+    @needs_gom
+    def test_installers_inside_a_download_are_unpacked(self):
+        with open("/bin/true", "rb") as f:
+            elf = f.read()
+        game = gog_installer(os.path.join(TMP, "wrap-game.sh"),
+                             {"data/noarch/game/CoolGame.x86_64": elf,
+                              "data/noarch/game/data.pak": "base"}, gameinfo="Cool Game\n1.0\n")
+        dlc = gog_installer(os.path.join(TMP, "wrap-dlc.sh"), {"data/noarch/game/dlc.pak": "dlc"}, lua=DLC_LUA)
+        logo = os.path.join(TMP, "wrap-logo.jpg")
+        with open(logo, "w") as f:
+            f.write("jpg")
+        tar = self.wrapper("wrap", {"cool_game_1_0.sh": game, "DLC/cool_game_extra_1_0.sh": dlc,
+                                    "logo_Cool_Game.jpg": logo})
+        self.serve({"Cool Game + 1 DLC [Linux, GOG].tar": tar})
+        part = self.part("Cool Game + 1 DLC [Linux, GOG].tar", tar, "game")
+        games = mkdir("wrap-games")
+        res = shelf.install_archive_item({"id": "wrap", "title": "Cool Game"}, [part], games, os.environ["GOM"],
+                                         lambda *a: None, lambda: False)
+        root = os.path.join(games, "Cool Game")
+        self.assertEqual(res["kind"], "gog")
+        self.assertEqual(res["path"], root)
+        self.assertFalse(res["nogame"])         # gom finds the game in it
+        self.assertTrue(os.path.isfile(os.path.join(root, "CoolGame.x86_64")))
+        self.assertEqual(open(os.path.join(root, "dlc.pak")).read(), "dlc")
+        self.assertTrue(os.path.isfile(os.path.join(root, "Extras", "logo_Cool_Game.jpg")))
+        left = [n for _d, _s, fs in os.walk(root) for n in fs if n.endswith(".sh")]
+        self.assertEqual(left, [])
+        self.assertTrue(any("unpacked them without running them" in n and "Cool Game - Extra" in n
+                            for n in res["notes"]))
+        self.assertEqual(sorted(os.listdir(games)), ["Cool Game"])
+
+    def test_dlc_installers_inside_an_add_on_go_into_the_game(self):
+        dlc = gog_installer(os.path.join(TMP, "wrapdlc.sh"), {"data/noarch/game/dlc2.pak": "x"}, lua=DLC_LUA)
+        tar = self.wrapper("wrapdlc", {"DLC/extra.sh": dlc})
+        self.serve({"dlc.tar": tar})
+        target = mkdir("wrapdlc-target")
+        res = shelf.install_archive_item({"id": "wrapdlc", "title": "D"}, [self.part("dlc.tar", tar, "dlc")],
+                                         mkdir("wrapdlc-games"), "", lambda *a: None, lambda: False, target=target)
+        self.assertEqual(res["added"], ["dlc.tar"])
+        self.assertEqual(sorted(os.listdir(target)), ["dlc2.pak"])
+
+    def test_an_installer_next_to_a_game_is_left_alone(self):
+        folder = mkdir("wrap-real")
+        put_elf(os.path.join(folder, "Game.x86_64"))
+        gog_installer(os.path.join(folder, "patch.sh"), {"data/noarch/game/p.pak": "p"}, lua=DLC_LUA)
+        self.assertIsNone(shelf.wrapped_installers(folder))
+        os.unlink(os.path.join(folder, "Game.x86_64"))
+        self.assertEqual([c["name"] for c in shelf.wrapped_installers(folder)], ["patch.sh"])
 
     def test_a_dlc_is_not_installed_as_a_game(self):
         dlc = gog_installer(os.path.join(TMP, "lone-dlc.sh"), {"data/noarch/game/extra.dat": "x"}, lua=DLC_LUA)

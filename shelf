@@ -1975,6 +1975,105 @@ def local_role(path):
             return {}
 
 
+def installer_kind(path):
+    """'gog' or 'yad' for an installer shelf unpacks without running it, else None."""
+    if not path.lower().endswith((".sh", ".run")) or os.path.islink(path) or not os.path.isfile(path):
+        return None
+    try:
+        if zipfile.is_zipfile(path):
+            with zipfile.ZipFile(path) as z:
+                return "gog" if any(n.startswith("data/noarch/") for n in z.namelist()) else None
+        return "yad" if yad_payload_size(path) else None
+    except (OSError, zipfile.BadZipFile):
+        return None
+
+
+def is_elf(path):
+    try:
+        with open(path, "rb") as f:
+            return f.read(4) == b"\x7fELF"
+    except OSError:
+        return False
+
+
+def wrapped_installers(folder, kind="game"):
+    """When FOLDER, an unpacked download, holds installers shelf can unpack and nothing to
+    start (a GOG game and its DLC installers tarred up together), those installers as
+    downloads with roles, biggest first; else None."""
+    found, loose = [], []
+    for dirpath, _dirs, files in os.walk(folder):
+        for n in files:
+            path = os.path.join(dirpath, n)
+            k = installer_kind(path)
+            (found if k else loose).append((path, k))
+    if not found or any(is_elf(path) for path, _k in loose):
+        return None
+    cands = []
+    for path, k in found:
+        c = {"name": os.path.relpath(path, folder), "size": os.path.getsize(path), "md5": "",
+             "path": path, "kind": k}
+        info = local_role(path) if k == "gog" else {}
+        if info.get("role"):
+            c.update(info, sure=True)
+        cands.append(c)
+    cands.sort(key=lambda c: -c["size"])
+    return classify_payloads(cands, kind)
+
+
+def unwrap(folder, cands, cancelled):
+    """Put what the installers CANDS (from wrapped_installers) hold in place of FOLDER: the
+    game's installer unpacked, the DLC for it over it, other loose files into Extras/.
+    Nothing is run. Each installer is deleted once unpacked. Returns (kind, skipped, notes)."""
+    main, ticked = default_choice(cands)
+    use = ([main] if main else []) + [c for c in cands if c is not main and c["name"] in ticked]
+    need = sum(c["size"] for c in use) + (64 << 20)
+    free = shutil.disk_usage(folder).free
+    if free < need:
+        raise ValueError("not enough disk space in %s to unpack the installers the download holds: "
+                         "%s free, about %s needed" % (short_path(folder), fmt_size(free), fmt_size(need)))
+    parent = os.path.dirname(folder)
+    stage = tempfile.mkdtemp(prefix=".unwrap-", dir=parent)
+    skipped, kind, done = 0, None, []
+    try:
+        for c in use:
+            tmp = stage if c is main else tempfile.mkdtemp(prefix=".addon-", dir=parent)
+            try:
+                k, s = unpack(c["path"], tmp, cancelled)
+                skipped += s
+                if c is main:
+                    flatten(stage)
+                else:
+                    r, s = merge_into(tmp if k == "gog" else addon_root(tmp, stage), stage)
+                    skipped += s
+                kind = kind or k
+                done.append(c)
+            finally:
+                if tmp is not stage:
+                    shutil.rmtree(tmp, ignore_errors=True)
+            os.unlink(c["path"])                  # its space is needed for the next one
+        installers = {c["path"] for c in cands}
+        for dirpath, _dirs, files in os.walk(folder):
+            for n in files:
+                path = os.path.join(dirpath, n)
+                if path in installers:
+                    continue
+                dest = os.path.join(stage, "Extras", os.path.relpath(path, folder))
+                os.makedirs(os.path.dirname(dest), exist_ok=True)
+                if not os.path.lexists(dest):
+                    os.rename(path, dest)
+        shutil.rmtree(folder)
+        os.rename(stage, folder)
+    except BaseException:
+        shutil.rmtree(stage, ignore_errors=True)
+        raise
+    what = ", ".join(payload_label(c) for c in done)
+    notes = ["the download held installers; shelf unpacked them without running them: " + what]
+    left = [payload_label(c) for c in cands if c not in done]
+    if left:
+        notes.append("left out from the installers: " + ", ".join(left))
+    return kind, skipped, notes
+
+
 def install_archive_item(item, parts, games_dir, gom, progress, cancelled, target=None, libs_at=None,
                          have=None):
     """Download PARTS (payloads of archive ITEM, each with a role) and unpack them without running
@@ -2032,9 +2131,17 @@ def install_archive_item(item, parts, games_dir, gom, progress, cancelled, targe
             progress("unpack", 0, 0)
             try:
                 kind, skipped = unpack(files[parts.index(main)], root, cancelled)
+                flatten(root)
+                inner = wrapped_installers(root) if kind in ("tar", "zip", "7z") else None
+                if inner:
+                    if shutil.disk_usage(root).free < sum(c["size"] for c in inner) + (64 << 20):
+                        with contextlib.suppress(OSError):  # it is unpacked and checked: its room is needed
+                            os.unlink(files[parts.index(main)])
+                    kind, s, more = unwrap(root, inner, cancelled)
+                    skipped += s
+                    notes += more
             except Damaged as e:
                 raise spoiled(e, main, files[parts.index(main)]) from e
-            flatten(root)
             added.append(main["name"])
             if kind == "installer" and len(parts) > 1:
                 notes.append("the add-ons were left out: the game's download is an installer shelf "
@@ -2048,6 +2155,11 @@ def install_archive_item(item, parts, games_dir, gom, progress, cancelled, targe
             try:
                 try:
                     k, s = unpack(f, tmp, cancelled)
+                    inner = wrapped_installers(tmp, "addon") if k in ("tar", "zip", "7z") else None
+                    if inner:
+                        k, s2, more = unwrap(tmp, inner, cancelled)
+                        s += s2
+                        notes += more
                 except Damaged as e:
                     damaged.append(spoiled(e, p, f))
                     notes.append("%s was left out: %s" % (payload_label(p), damaged[-1]))

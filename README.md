@@ -47,7 +47,8 @@ shelf --run "$(shelf --list | dmenu -i -p play)"   # play time is counted here t
   written to disk. *Install* downloads the game (checked against archive.org's md5, resumed
   after a dropped connection) and unpacks it into `~/Games/<title>` without running anything
   from it: GOG installers are unzipped, LinuxRuleZ! installers have their embedded `tar.zst`
-  read out, and `.tar`, `.zip` and `.7z` archives are unpacked with checks against paths and
+  read out, installers bundled in an archive (a game's installer with its DLC installers) are
+  unpacked the same way, the DLC over the game, and `.tar`, `.zip` and `.7z` archives are unpacked with checks against paths and
   links that point outside, and against the archive's own checksums. An installer shelf can't
   read is kept as is and runs in the sandbox on the first start. Removing such a game from the
   shelf can delete its folder too.
