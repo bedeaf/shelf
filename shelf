@@ -12,13 +12,16 @@
 # game's title is sent. Turn it off in the window's menu, or with SHELF_OFFLINE=1.
 # Downloaded images must be JPEG, PNG or WebP and are re-encoded before they are kept.
 
+import bz2
 import contextlib
 import difflib
 import fcntl
 import hashlib
 import html
 import http.client
+import io
 import json
+import lzma
 import os
 import queue
 import random
@@ -38,6 +41,7 @@ import urllib.parse
 import urllib.request
 import uuid
 import zipfile
+import zlib
 from datetime import date
 
 import gi
@@ -140,6 +144,7 @@ entry:focus, button:hover, button:focus { border-color: #8a8a8a; color: #ffffff;
 button:disabled, entry:disabled { color: #505050; border-color: #1c1c1c; }
 button.primary { background-color: #dcdcdc; color: #000000; border-color: #dcdcdc; font-weight: 600; }
 button.primary:hover, button.primary:focus { background-color: #ffffff; color: #000000; }
+button.primary:disabled { background-color: #262626; color: #6a6a6a; border-color: #262626; }
 button.flat { background: none; border-color: transparent; padding-left: 0; padding-right: 0;
     color: #c8c8c8; }
 button.flat:hover, button.flat:focus { border-color: transparent; color: #ffffff; text-decoration: underline; }
@@ -579,6 +584,10 @@ class Library:
         game = dict(game)
         game["id"] = uuid.uuid4().hex[:12]
         old = self.history.get(history_key(game))
+        if old is None and game.get("archive"):     # removed before shelf knew the download:
+            legacy = self.history.get("archive:" + game["archive"])
+            if legacy and "removed" in legacy:      # one game of the item gets it back, once
+                old = legacy
         if old:
             for k in self.REMEMBERED:
                 if old.get(k) and not game.get(k):
@@ -595,7 +604,8 @@ class Library:
         g = self.by_id.pop(gid, None)
         if g is not None:
             self.games.remove(g)
-            entry = {k: g[k] for k in ("title", "path", "archive") + self.REMEMBERED if g.get(k)}
+            entry = {k: g[k] for k in ("title", "path", "archive", "archive_file") + self.REMEMBERED
+                     if g.get(k)}
             entry["removed"] = int(time.time())
             self.history[history_key(g)] = entry
         return g
@@ -623,8 +633,11 @@ class Library:
 
 
 def history_key(g):
-    """Archive games are known by their archive.org item, everything else by its folder."""
-    return "archive:" + g["archive"] if g.get("archive") else "dir:" + game_dir(g["path"])
+    """Archive games are known by their archive.org item and the download they came from (an
+    item can hold several games), everything else by its folder."""
+    if g.get("archive"):
+        return "archive:%s%s" % (g["archive"], "/" + g["archive_file"] if g.get("archive_file") else "")
+    return "dir:" + game_dir(g["path"])
 
 
 def book_run(g, start, end, started, rc, error=None, approx=False):
@@ -645,7 +658,8 @@ def book_run(g, start, end, started, rc, error=None, approx=False):
 class Settings(dict):
     DEFAULTS = {"tab": "all", "sort": "name", "zoom": 200, "details": True, "online": True,
                 "width": 1260, "height": 860, "maximized": False, "view": "library",
-                "archive_tab": "all", "archive_sort": "popular", "games_dir": "~/Games"}
+                "archive_tab": "all", "archive_sort": "popular", "games_dir": "~/Games",
+                "archive_source": "all", "sources": {}, "custom_sources": []}
 
     def __init__(self, path=SETTINGS):
         super().__init__(self.DEFAULTS)
@@ -941,6 +955,21 @@ CATALOG_MAX_AGE = 86400
 PAYLOAD_EXT = (".sh", ".run", ".tar.xz", ".txz", ".tar.gz", ".tgz", ".tar.zst", ".tar.bz2", ".tar",
                ".zip", ".7z")
 IDENT_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
+# Where the Archive view finds games: each source is one archive.org search. The first is the
+# collection gom was made for; the others gather Linux games uploaded anywhere else on the site.
+# Items that turn up in several sources are listed once.
+SOURCES = (
+    {"id": "phoenix", "name": "PhoeNix Games Lab", "query": "collection:" + ARCHIVE_COLLECTION},
+    {"id": "gog", "name": "GOG uploads", "query": "(title:(gog) AND title:(linux)) AND mediatype:software"},
+    {"id": "rulez", "name": "LinuxRuleZ! uploads",
+     "query": '(title:(linuxrulez) OR title:("linux rulez") OR title:("linux rule z")) AND mediatype:software'},
+    {"id": "tagged", "name": "Tagged as Linux games",
+     "query": '(subject:("linux game" OR "linux games" OR "linux gaming") OR '
+              'title:("native linux" OR "linux native")) AND mediatype:software'},
+)
+SOURCE_LIMIT = 3000                 # items per source: a grid of more is no use to anybody
+MIN_ITEM_SIZE = 256 * 1024          # smaller items are links, scripts or empty uploads, not games
+OTHER_OS_RE = re.compile(r"\b(windows|win32|win64|macos|osx|android|apk)\b", re.I)
 
 
 class Cancelled(Exception):
@@ -948,21 +977,86 @@ class Cancelled(Exception):
 
 
 def ia_title(raw):
-    """'Trine 2 (v2.01 build 425) [Linux, GOG, Archive]' -> ('Trine 2', 'v2.01 build 425', ['GOG', 'Archive'])"""
+    """'Trine 2 (v2.01 build 425) [Linux, GOG, Archive]' -> ('Trine 2', 'v2.01 build 425', ['GOG', 'Archive']).
+    A bracket without a digit is a tag, not a version: 'Dusk (GOG Linux version)' -> tag 'GOG'."""
+    raw = re.sub(r"\.(7z|zip|tar(\.\w+)?|tgz|txz|sh|run)$", "", raw.strip(), flags=re.I)
     tags = []
     for grp in re.findall(r"\[([^\]]*)\]", raw):
-        tags += [t.strip() for t in grp.split(",") if t.strip() and t.strip().lower() != "linux"]
+        tags += [t.strip(" _") for t in grp.split(",") if t.strip(" _") and t.strip(" _").lower() != "linux"]
     m = re.match(r"\s*([^\[]*?)\s*(?:\(([^)]*)\))?\s*(?:\[|$)", raw)
     name = (m.group(1) if m else "") or raw
-    version = (m.group(2) if m else "") or ""
-    return name.strip(), version.strip(), tags
+    version = ((m.group(2) if m else "") or "").strip()
+    if version and not re.search(r"\d", version):
+        for t in version.split(","):
+            t = re.sub(r"\b(linux|version|ver)\b", " ", t, flags=re.I)
+            t = re.sub(r"\s+", " ", t).strip(" -?")
+            if len(t) > 1 and t not in tags:
+                tags.append(t)
+        version = ""
+    return tidy_name(name) or name.strip(), version, tags
 
 
-def fetch_catalog():
-    q = urllib.parse.urlencode([("q", "collection:" + ARCHIVE_COLLECTION)] +
+NOISE_WORDS = {"linux", "gog", "phoenix", "games", "lab", "steam", "rip", "native", "port", "x86", "x64",
+               "amd64", "x86_64", "game"}
+
+
+def tidy_name(name):
+    """'Unreal II (GOG version) for Linux' -> 'Unreal II'; an identifier used as a title,
+    'hollow-knight-linux-gog-phoenix-games-lab' or 'game-Hotline_Miami_', -> 'Hollow Knight', 'Hotline Miami'."""
+    name = re.sub(r"\s*\([^)]*\b(linux|gog|version|port|native)\b[^)]*\)", " ", name, flags=re.I)
+    name = re.sub(r"\s*[-–—:]?\s*\b(for linux|linux native|native linux|gog linux|linux)\s*$", "", name.strip(),
+                  flags=re.I)
+    if " " not in name.strip() and re.search(r"[-_]", name):
+        words = [w for w in re.split(r"[-_]+", name) if w and w.lower() not in NOISE_WORDS]
+        name = " ".join(w if any(ch.isupper() for ch in w) else w.capitalize() for w in words)
+    return re.sub(r"\s+", " ", name).strip(" -_")
+
+
+ADDON_RE = re.compile(r"\b(mods?|dlcs?|expansion pack|translation|locali[sz]ation|русификатор|"
+                      r"українізатор|files for|mod ?pack|patches|patch(?!\s*\d))\b", re.I)
+EXTRAS_RE = re.compile(r"\b(soundtrack|ost|artbook|art ?book|wallpapers?|manuals?|magazine|comics?)\b", re.I)
+
+
+def item_kind(name):
+    """What an archive item holds, judged by its name: 'game', 'addon' (DLC, mods, patches:
+    files that go into a game) or 'extras' (soundtracks, artbooks). '+ DLC' after a name means
+    the game comes with them, so only the part before the first ' + ' counts."""
+    head = name.split(" + ")[0]
+    if EXTRAS_RE.search(head):
+        return "extras"
+    return "addon" if ADDON_RE.search(head) else "game"
+
+
+def source_list(settings):
+    """Every source shelf knows: the built-in ones, then the user's own."""
+    return list(SOURCES) + [s for s in settings.get("custom_sources") or []
+                            if isinstance(s, dict) and all(isinstance(s.get(k), str) and s[k]
+                                                           for k in ("id", "name", "query"))]
+
+
+def enabled_sources(settings):
+    on = settings.get("sources") or {}
+    return [s for s in source_list(settings) if on.get(s["id"], True)]
+
+
+def source_from_text(text):
+    """What the user typed into 'Add a source': an archive.org link, a collection (or item)
+    identifier, or a search in archive.org's own syntax. Returns the search, or None."""
+    text = text.strip()
+    m = re.match(r"^(?:https?://)?(?:www\.)?archive\.org/(?:details|download)/([^/?#\s]+)", text)
+    ident = urllib.parse.unquote(m.group(1)) if m else text
+    if IDENT_RE.match(ident) and ":" not in ident:
+        return "collection:%s OR identifier:%s" % (ident, ident)
+    if m or not text or re.match(r"^(https?://|www\.|archive\.org/)", text, re.I):
+        return None
+    return text
+
+
+def fetch_catalog(query, limit=SOURCE_LIMIT):
+    q = urllib.parse.urlencode([("q", query)] +
                                [("fl[]", f) for f in ("identifier", "title", "item_size", "downloads",
                                                       "publicdate")] +
-                               [("rows", "10000"), ("output", "json")])
+                               [("sort[]", "downloads desc"), ("rows", str(limit)), ("output", "json")])
     data = json.loads(http_get(ARCHIVE_URL + "/advancedsearch.php?" + q, 32 << 20))
     items = []
     for d in data["response"]["docs"]:
@@ -970,30 +1064,120 @@ def fetch_catalog():
         if not isinstance(ident, str) or not IDENT_RE.match(ident):
             continue
         raw = raw if isinstance(raw, str) and raw.strip() else ident
-        if raw.lstrip().startswith("["):         # "[How To] ..." guides, not games
+        raw = re.sub(r"\s+", " ", raw).strip()
+        if raw.startswith("["):                  # "[How To] ..." guides, not games
+            continue
+        if OTHER_OS_RE.search(raw) and "linux" not in raw.lower():
+            continue                             # "Frozen Bubble (Windows port)"
+        size = to_int(d.get("item_size"))
+        if size < MIN_ITEM_SIZE:
             continue
         name, version, tags = ia_title(raw)
         items.append({"id": ident, "raw": raw, "title": name, "version": version, "tags": tags,
-                      "size": int(d.get("item_size") or 0), "downloads": int(d.get("downloads") or 0),
+                      "kind": item_kind(name), "size": size, "downloads": to_int(d.get("downloads")),
                       "date": str(d.get("publicdate") or "")[:10]})
     return items
 
 
+def to_int(v):
+    try:
+        return int(v or 0)
+    except (TypeError, ValueError):
+        return 0
+
+
 def load_catalog():
+    """{source id: {"query", "fetched", "items"}} as last fetched. The one-list file of shelf
+    1.0 belongs to the first source."""
     try:
         with open(CATALOG, encoding="utf-8") as f:
             raw = json.load(f)
-        return raw["items"], float(raw["fetched"])
-    except (OSError, ValueError, KeyError, TypeError):
-        return [], 0.0
+        if isinstance(raw.get("sources"), dict):
+            out = {}
+            for sid, e in raw["sources"].items():
+                if isinstance(e, dict) and isinstance(e.get("items"), list) and isinstance(e.get("query"), str):
+                    out[sid] = {"query": e["query"], "fetched": float(e.get("fetched") or 0),
+                                "items": [i for i in e["items"] if isinstance(i, dict) and i.get("id")]}
+            return out
+        return {SOURCES[0]["id"]: {"query": SOURCES[0]["query"], "fetched": float(raw["fetched"]),
+                                   "items": raw["items"]}}
+    except (OSError, ValueError, KeyError, TypeError, AttributeError):
+        return {}
 
 
-def save_catalog(items):
+DAMAGED = os.path.join(ARCHIVE_DIR, "damaged.json")
+
+
+def load_damaged():
+    """{"<item>/<download>": md5} of the downloads that are broken on archive.org itself."""
+    try:
+        with open(DAMAGED, encoding="utf-8") as f:
+            raw = json.load(f)
+        return {k: v for k, v in raw.items() if isinstance(k, str) and isinstance(v, str) and v}
+    except (OSError, ValueError, AttributeError):
+        return {}
+
+
+def mark_damaged(ident, pairs):
+    """Remember PAIRS ([download name, md5]) of item IDENT as broken on archive.org. Only
+    downloads with a checksum count: without one a bad transfer looks the same."""
+    pairs = [(n, m) for n, m in pairs if n and m]
+    if not pairs:
+        return
+    known = load_damaged()
+    known.update({"%s/%s" % (ident, n): m for n, m in pairs})
+    os.makedirs(ARCHIVE_DIR, mode=0o700, exist_ok=True)
+    tmp = DAMAGED + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(known, f, indent=1, sort_keys=True)
+    os.replace(tmp, DAMAGED)
+
+
+def drop_damaged(ident, files, known):
+    """FILES of item IDENT without the downloads KNOWN to be broken. One uploaded again since
+    (it has another md5) is kept. Returns (files, [names left out])."""
+    keep, gone = [], []
+    for f in files:
+        md5 = known.get("%s/%s" % (ident, f.get("name")))
+        if md5 and md5 == (f.get("md5") or ""):
+            gone.append(f["name"])
+        else:
+            keep.append(f)
+    return keep, gone
+
+
+def save_catalog(entries):
     os.makedirs(ARCHIVE_DIR, mode=0o700, exist_ok=True)
     tmp = CATALOG + ".tmp"
     with open(tmp, "w", encoding="utf-8") as f:
-        json.dump({"fetched": time.time(), "items": items}, f)
+        json.dump({"version": 2, "sources": entries}, f)
     os.replace(tmp, CATALOG)
+
+
+def stale_sources(entries, sources, force=False, now=None):
+    """The sources whose list must be fetched: new ones, changed ones and old ones."""
+    now = time.time() if now is None else now
+    return [s for s in sources
+            if force or s["id"] not in entries or entries[s["id"]]["query"] != s["query"]
+            or now - entries[s["id"]]["fetched"] > CATALOG_MAX_AGE]
+
+
+def merge_catalog(entries, sources):
+    """One list from the enabled sources, each item once, with "src" naming every source it
+    came from. Items cached before shelf knew about kinds get theirs here."""
+    by_id, out = {}, []
+    for s in sources:
+        e = entries.get(s["id"])
+        if not e or e["query"] != s["query"]:
+            continue
+        for item in e["items"]:
+            have = by_id.get(item["id"])
+            if have is None:
+                have = by_id[item["id"]] = dict(item, src=[])
+                have.setdefault("kind", item_kind(have.get("title") or ""))
+                out.append(have)
+            have["src"].append(s["id"])
+    return out
 
 
 def ia_metadata(ident):
@@ -1004,9 +1188,10 @@ def ia_file_url(ident, name):
     return "%s/download/%s/%s" % (ARCHIVE_URL, ident, urllib.parse.quote(name))
 
 
-def payload_candidates(files):
-    """Downloads that hold the game itself, biggest first. Screenshots, metadata and old
-    versions (in old/ folders) are left out."""
+def payload_candidates(files, kind="game"):
+    """Downloads that hold the game or something for it, biggest first, each with the role
+    payload_role guesses for it. Screenshots, metadata and old versions (in old/ folders)
+    are left out."""
     out = []
     for f in files:
         name = f.get("name") or ""
@@ -1015,20 +1200,284 @@ def payload_candidates(files):
             continue
         if re.search(r"(^|/)(old|older|backup)/", low) or low.startswith("images/"):
             continue
-        try:
-            size = int(f.get("size") or 0)
-        except ValueError:
-            size = 0
-        out.append({"name": name, "size": size, "md5": f.get("md5") or ""})
+        out.append({"name": name, "size": to_int(f.get("size")), "md5": f.get("md5") or ""})
     out.sort(key=lambda f: -f["size"])
-    return out
+    return classify_payloads(out, kind)
 
 
-def pick_payload(cands):
-    """The obvious main download, or None when the user should choose."""
-    if len(cands) == 1 or (len(cands) > 1 and cands[0]["size"] > 5 * cands[1]["size"]):
-        return cands[0]
-    return None
+# ------------------------------------------------------------------ what a download is
+#
+# An archive item is not always one game. Next to it there can be DLC installers, mods,
+# translations, libraries the game needs on newer systems, soundtracks and artbooks, one
+# installer per language, or several games of a series. Each download gets a role:
+#   game   a game of its own; it gets a folder and a place in the library
+#   dlc    official add-on content; unpacked over the game it belongs to
+#   mod    a mod, patch or translation; also unpacked over the game, only when asked for
+#   libs   shared libraries; only the ones the system lacks are kept, in the game's shelf-libs/
+#   extra  bonus material (music, pictures, books); unpacked into the game's Extras/ folder
+# The name decides first. Where the download is a zip (GOG installers are), shelf then reads
+# its table of contents straight from archive.org, a few kilobytes, without downloading it:
+# a GOG DLC installer says which game it depends on, a game installer names its game.
+
+ROLES = {"game": "game", "dlc": "DLC", "mod": "mod", "libs": "libraries", "extra": "extra"}
+LANGS = {"en": "english", "ru": "russian", "es": "spanish", "fr": "french", "de": "german", "pl": "polish",
+         "it": "italian", "pt": "portuguese", "zh": "chinese", "ja": "japanese", "ko": "korean",
+         "tr": "turkish", "cs": "czech", "hu": "hungarian", "uk": "ukrainian"}
+ROLE_DIRS = (("libs", r"libs?|librar(y|ies)|runtimes?|deps|dependencies"),
+             ("extra", r"bonus(es)?|extras?|goodies|soundtracks?|osts?|music|artbooks?|art|artworks?|"
+                       r"wallpapers?|manuals?|docs?|documents?|books?|guides?"),
+             ("dlc", r"dlcs?|add-?ons?|expansions?"),
+             ("mod", r"mods?|patch(es)?|fix(es)?|translations?|locali[sz]ations?|cracks?"))
+EXTRA_WORDS = {"soundtrack", "ost", "wallpaper", "wallpapers", "artbook", "artworks", "artwork", "poster",
+               "posters", "avatars", "manual", "manuals", "guide", "referencecard", "sketches", "comic",
+               "comics", "goodies", "booklet", "behindthescenes", "makingof", "bonus", "conceptart", "music"}
+PAIRS = (("season", "pass", "seasonpass"), ("art", "book", "artbook"), ("making", "of", "makingof"),
+         ("behind", "scenes", "behindthescenes"), ("concept", "art", "conceptart"),
+         ("reference", "card", "referencecard"))
+DLC_WORDS = {"dlc", "dlcs", "expansion", "upgrade", "addon", "supporter", "seasonpass"}
+MOD_WORDS = {"mod", "mods", "patch", "translation", "localization", "русификатор", "українізатор",
+             "interface", "texture", "textures", "hq"}
+
+
+def payload_role(name):
+    """(role, language) of one download, from its path in the item. The language is one of
+    LANGS' values when the path names one, else ''."""
+    parts = name.lower().split("/")
+    base = parts[-1]
+    stem = re.sub(r"\.(sh|run|tar\.\w+|tgz|txz|tar|zip|7z)$", "", base)
+    # "Astral_Ascent_+4_DLC_(v1405)": a game that comes with its DLC, not a DLC
+    stem = re.sub(r"\+[\s_.]*(all[\s_.]*)?(\d+[\s_.]*)?(dlcs?|bonus(es)?|extras?)(?![a-z])", " ", stem)
+    # tags such as [Linux, GOG, Fixed Libs] or (v2.0) describe the upload, not what it is
+    stem = re.sub(r"\[[^\]]*\]|\([^)]*\)", " ", stem)
+    tokens = [w for w in re.split(r"[^0-9a-zа-яёіїєґ]+", stem) if w]
+    words = set(tokens)
+    for a, b, both in PAIRS:
+        if a in words and b in words:
+            words.add(both)
+    langs = set(LANGS.values())
+    lang = next((w for w in tokens if w in langs), "") or next((p for p in parts[:-1] if p in langs), "")
+    if (base.startswith("lib") and ".so" in base) or tokens[:1] == ["libs"]:
+        return "libs", lang
+    for d in reversed(parts[:-1]):
+        for role, pat in ROLE_DIRS:
+            if re.fullmatch(pat, d):
+                return role, lang
+    if words & EXTRA_WORDS:
+        return "extra", lang
+    if words & DLC_WORDS:
+        return "dlc", lang
+    if words & MOD_WORDS:
+        return "mod", lang
+    return "game", lang
+
+
+def classify_payloads(cands, kind="game"):
+    """Give each download its role: what was read from inside it (sure) wins over its name.
+    A 'game' a thirtieth the size of the biggest one is a mod, not another build of the game;
+    when nothing looks like a game, the biggest guess is one, unless the item itself is an
+    add-on or extras."""
+    for c in cands:
+        role, lang = payload_role(c["name"])
+        c["lang"] = lang
+        if not c.get("sure"):
+            c["role"] = role
+    if kind in ("addon", "extras"):     # a mod uploaded on its own: what looks like a game is the mod
+        for c in cands:
+            if not c.get("sure") and c["role"] == "game":
+                c["role"] = "mod" if kind == "addon" else "extra"
+    games = [c for c in cands if c["role"] == "game"]
+    if games:
+        big = max(c["size"] for c in games)
+        for c in games:
+            if not c.get("sure") and c["size"] * 30 < big and c["size"] < 64 << 20:
+                c["role"] = "mod"
+    elif kind == "game":
+        guess = [c for c in cands if not c.get("sure") and c["role"] in ("dlc", "mod", "extra")]
+        if guess:
+            max(guess, key=lambda c: c["size"])["role"] = "game"
+    return cands
+
+
+def user_lang():
+    for var in ("LC_ALL", "LC_MESSAGES", "LANG"):
+        v = os.environ.get(var)
+        if v and v not in ("C", "POSIX") and not v.startswith("C."):
+            return LANGS.get(v[:2].lower(), "english")
+    return "english"
+
+
+def belongs_to(addon, game):
+    """Is ADDON (dlc, mod, libs) meant for GAME? Same language (or none given), and when
+    both were read from inside, the name the DLC depends on."""
+    if addon["lang"] and addon["lang"] != game["lang"]:
+        return False
+    if addon.get("for") and game.get("ptitle"):
+        return norm(addon["for"]) == norm(game["ptitle"])
+    return True
+
+
+def default_choice(cands, lang=None):
+    """(game, names of the add-ons to tick) for a fresh look at an item: the biggest game in
+    the user's language (else English, else any), its DLC and libraries. Mods and extras
+    only when the user asks for them."""
+    lang = lang or user_lang()
+    games = [c for c in cands if c["role"] == "game"]
+    pref = ([c for c in games if c["lang"] == lang] or [c for c in games if c["lang"] in ("", "english")]
+            or games)
+    main = max(pref, key=lambda c: c["size"]) if pref else None
+    if main is None:                # an add-on item: everything in it, extras only when that is all
+        return None, ({c["name"] for c in cands if c["role"] != "extra"} or {c["name"] for c in cands})
+    return main, {c["name"] for c in cands if c["role"] in ("dlc", "libs") and belongs_to(c, main)}
+
+
+ACRONYMS = {"dlc", "ost", "gog", "hq", "hd", "ii", "iii", "iv", "vi", "vii", "viii", "ix", "rpg", "3d", "2d"}
+
+
+def pretty_file(base):
+    """'kerbal_space_program_breaking_ground_dlc_1_12_5_03190_61624.sh' ->
+    'Kerbal Space Program Breaking Ground DLC'. Names with capitals or spaces are kept as they are."""
+    stem = re.sub(r"\.(sh|run|tar\.\w+|tgz|txz|tar|zip|7z)$", "", base, flags=re.I)
+    if " " in stem:
+        return stem
+    if re.search(r"[A-Z]", stem):
+        return re.sub(r"_+", " ", stem).strip()
+    t = re.sub(r"^gog_", "", stem)
+    t = re.sub(r"(?<=[a-z])_s(?=_|$)", "'s", t)        # baldur_s_gate
+    t = re.sub(r"[_.]+", " ", t)
+    t = re.sub(r"(\s+v?\d+[a-z]?)+$", "", t).strip() or stem
+    return " ".join(w.upper() if w in ACRONYMS else w.capitalize() for w in t.split())
+
+
+def payload_label(c):
+    """'Factorio: Space Age' for one read from inside, else a tidied file name."""
+    base = os.path.basename(c["name"])
+    name = c.get("ptitle") or pretty_file(base)
+    if c["lang"] and c["lang"] not in name.lower():
+        name += " · " + c["lang"].capitalize()
+    return name
+
+
+class RemoteFile(io.RawIOBase):
+    """A file on a web server, read with HTTP range requests: zipfile can read an installer's
+    table of contents through it without downloading the installer. BUDGET caps the bytes.
+    The first request follows archive.org's redirect; the rest reuse one connection."""
+
+    def __init__(self, url, size, budget=8 << 20):
+        super().__init__()
+        self.url, self.size, self.pos, self.budget = url, size, 0, budget
+        self.block, self.block_at = b"", 0
+        self.conn = None
+
+    def close(self):
+        if self.conn:
+            self.conn.close()
+            self.conn = None
+        super().close()
+
+    def fetch(self, start, end):
+        headers = {"User-Agent": UA, "Range": "bytes=%d-%d" % (start, end)}
+        if self.conn is None:
+            with urllib.request.urlopen(urllib.request.Request(self.url, headers=headers), timeout=30) as r:
+                if r.status != 206:
+                    raise ValueError("the server does not send parts of files")
+                self.url = r.url
+                data = r.read(end - start + 2)
+            u = urllib.parse.urlsplit(self.url)
+            self.conn = (http.client.HTTPSConnection if u.scheme == "https" else
+                         http.client.HTTPConnection)(u.netloc, timeout=30)
+            return data
+        u = urllib.parse.urlsplit(self.url)
+        for again in (True, False):
+            try:
+                self.conn.request("GET", u.path + ("?" + u.query if u.query else ""), headers=headers)
+                r = self.conn.getresponse()
+                data = r.read(end - start + 2)
+                if r.status != 206:
+                    raise ValueError("the server does not send parts of files")
+                return data
+            except (OSError, http.client.HTTPException):
+                self.conn.close()               # a kept-alive connection the server dropped
+                if not again:
+                    raise
+        return b""
+
+    def readable(self):
+        return True
+
+    def seekable(self):
+        return True
+
+    def tell(self):
+        return self.pos
+
+    def seek(self, off, whence=0):
+        self.pos = off if whence == 0 else self.pos + off if whence == 1 else self.size + off
+        return self.pos
+
+    def readinto(self, b):
+        n = min(len(b), self.size - self.pos)
+        if n <= 0:
+            return 0
+        if not (self.block_at <= self.pos and self.pos + n <= self.block_at + len(self.block)):
+            start, end = self.pos, min(self.size, self.pos + max(n, 64 << 10)) - 1
+            if start >= self.size - (64 << 10):   # the end record: take the table of contents along
+                start = max(0, min(start, self.size - (256 << 10)))
+            self.budget -= end - start + 1
+            if self.budget < 0:
+                raise ValueError("its table of contents is too big to read from afar")
+            self.block, self.block_at = self.fetch(start, end), start
+        chunk = self.block[self.pos - self.block_at:self.pos - self.block_at + n]
+        b[:len(chunk)] = chunk
+        self.pos += len(chunk)
+        return len(chunk)
+
+
+MEDIA_EXT = (".jpg", ".jpeg", ".png", ".webp", ".gif", ".bmp", ".tif", ".tiff", ".svg", ".ico", ".psd",
+             ".pdf", ".txt", ".nfo", ".md", ".html", ".htm", ".rtf", ".doc", ".docx", ".epub", ".cbz",
+             ".cbr", ".mp3", ".ogg", ".flac", ".wav", ".m4a", ".opus", ".aac", ".m3u", ".cue", ".mp4",
+             ".mkv", ".webm", ".avi", ".mov", ".url")
+
+
+def peek_zip(fileobj):
+    """What a zip (or a GOG installer, which is a zip behind a shell script) holds, from its
+    table of contents and two small files in it. Returns {} when it can't tell, else
+    {"role": ..., "ptitle": the game's or DLC's own name, "for": the game a DLC needs}."""
+    with zipfile.ZipFile(fileobj) as z:
+        infos = {i.filename: i for i in z.infolist()}
+
+        def small(name):
+            i = infos.get(name)
+            return z.read(i).decode("utf-8", "replace") if i and i.file_size < 1 << 20 else ""
+        lua = small("scripts/config.lua")
+        title = re.search(r'^\s*local\s+game_title\s*=\s*"([^"\n]*)"', lua, re.M)
+        depends = re.search(r'^\s*local\s+depends\s*=\s*"([^"\n]*)"', lua, re.M)
+        if depends and depends.group(1).strip():
+            return {"role": "dlc", "ptitle": title.group(1).strip() if title else "",
+                    "for": depends.group(1).strip()}
+        info = small("data/noarch/gameinfo").strip().splitlines()
+        if info or title:
+            return {"role": "game", "ptitle": (info[0] if info else title.group(1)).strip()}
+        files = [n for n, i in infos.items() if not i.is_dir()]
+        if files and all(n.lower().endswith(MEDIA_EXT) for n in files):
+            return {"role": "extra"}
+        if files and all(".so" in os.path.basename(n) for n in files):
+            return {"role": "libs"}
+    return {}
+
+
+def can_peek(c):
+    return c["name"].lower().endswith((".sh", ".run", ".zip")) and c["size"] > 0
+
+
+def peek_payload(ident, c):
+    """peek_zip over the network, for one download of an archive item."""
+    f = RemoteFile(ia_file_url(ident, c["name"]), c["size"])
+    try:
+        return peek_zip(f)
+    except zipfile.BadZipFile:
+        return {}
+    finally:
+        f.close()
 
 
 def logo_file(files):
@@ -1140,11 +1589,74 @@ def yad_payload_size(path):
     return int(m.group(1)) if m else None
 
 
+class Checked(io.RawIOBase):
+    """A gzip, bzip2 or xz stream decompressed while it is read, with the checksum each format
+    carries checked. tarfile's stream reader skips those checksums, so a broken archive would
+    unpack wrong bytes without a word. Members one after another are read like gzip does;
+    zero padding or other bytes after the last one are ignored. Anything else passes through
+    untouched (fmt is None). Damage raises Damaged."""
+
+    FORMATS = ((b"\x1f\x8b", lambda: zlib.decompressobj(31)), (b"BZh", bz2.BZ2Decompressor),
+               (b"\xfd7zXZ\x00", lzma.LZMADecompressor))
+
+    def __init__(self, f):
+        super().__init__()
+        self.f, self.out, self.pos, self.ended = f, b"", 0, False
+        self.pending = f.read(6)
+        self.fmt = next((fm for fm in self.FORMATS if self.pending.startswith(fm[0])), None)
+        self.d = self.fmt[1]() if self.fmt else None
+
+    def readable(self):
+        return True
+
+    def readinto(self, b):
+        while self.pos >= len(self.out) and not self.ended:
+            self.out, self.pos = self.more(), 0
+        n = min(len(b), len(self.out) - self.pos)
+        b[:n] = self.out[self.pos:self.pos + n]
+        self.pos += n
+        return n
+
+    def more(self):
+        """The next piece of output; sets ended at the end of the data."""
+        data, self.pending = self.pending or self.f.read(1 << 16), b""
+        if self.fmt is None:
+            self.ended = not data
+            return data
+        if self.d is None:              # after a member: another one, or the end
+            magic = self.fmt[0]
+            while 0 < len(data) < len(magic):
+                more = self.f.read(len(magic) - len(data))
+                if not more:
+                    break
+                data += more
+            if not data.startswith(magic):
+                self.ended = True
+                return b""
+            self.d = self.fmt[1]()
+        if not data:
+            raise Damaged("it ends too early, part of it is missing")
+        try:
+            out = self.d.decompress(data)
+        except (zlib.error, OSError, EOFError, lzma.LZMAError) as e:
+            raise Damaged(damage_reason(e)) from e
+        if self.d.eof:                  # the member's checksum was right
+            self.pending, self.d = self.d.unused_data, None
+        return out
+
+    def drain(self):
+        """Read to the end, so that the last checksum is checked too."""
+        while not self.ended:
+            self.more()
+
+
 def extract_tar(stream, dest, cancelled):
     """Unpack a tar stream with Python's 'data' filter: no absolute paths, nothing outside
-    DEST, no device files or setuid bits. Unsafe entries are skipped and counted."""
+    DEST, no device files or setuid bits. Unsafe entries are skipped and counted. The whole
+    stream is read, so that a damaged archive raises Damaged instead of unpacking."""
     skipped, real = 0, os.path.realpath(dest)
-    with tarfile.open(fileobj=stream, mode="r|*") as t:
+    data = Checked(stream)
+    with tarfile.open(fileobj=data, mode="r|" if data.fmt else "r|*") as t:
         for m in t:
             if cancelled():
                 raise Cancelled
@@ -1163,6 +1675,7 @@ def extract_tar(stream, dest, cancelled):
                 t.extract(m, dest, filter="data")
             except tarfile.FilterError:
                 skipped += 1
+    data.drain()
     return skipped
 
 
@@ -1235,10 +1748,15 @@ def extract_7z(path, dest, cancelled):
         if cancelled():
             proc.kill()
             proc.wait()
+            proc.stderr.close()
             raise Cancelled
         time.sleep(0.2)
+    err = proc.stderr.read().strip()
+    proc.stderr.close()
     if proc.returncode != 0:
-        raise ValueError("7z failed: %s" % proc.stderr.read().strip()[-200:])
+        if re.search(r"CRC Failed|Data Error|Unexpected end of (data|archive)", err, re.I):
+            raise Damaged("7z: " + err[-200:])
+        raise ValueError("7z failed: %s" % err[-200:])
     skipped, real = 0, os.path.realpath(dest)
     for root, dirs, files in os.walk(dest):
         for n in dirs + files:
@@ -1249,9 +1767,65 @@ def extract_7z(path, dest, cancelled):
     return skipped
 
 
+class Damaged(ValueError):
+    """A download arrived whole but its archive cannot be read. PART is its name in the archive
+    item; MD5 is set when it matched archive.org's own checksum, that is when the file on
+    archive.org is broken itself and downloading it again cannot help."""
+
+    def __init__(self, text, reason="", part=None, md5=""):
+        super().__init__(text)
+        self.reason, self.part, self.md5 = reason or text, part, md5
+        self.more = []      # the other damaged downloads of the same install
+
+    def pairs(self):
+        """[[download name, md5]] of every damaged download this error stands for."""
+        return [[e.part, e.md5] for e in [self] + self.more if e.part]
+
+
+def damage_reason(e):
+    """Plain words for what broke in an archive, from the error its reader raised."""
+    if isinstance(e, Damaged):
+        return e.reason
+    text = str(e).lower()
+    if isinstance(e, EOFError) or "end of" in text or "truncated" in text or "too early" in text:
+        return "it ends too early, part of it is missing"
+    if "crc" in text or "check" in text:
+        return "its checksum is wrong"
+    return "its data is broken"
+
+
 def unpack(path, dest, cancelled):
     """Unpack a download into DEST without running anything from it. Returns (kind, skipped);
-    kind 'installer' means it could not be unpacked and was kept as a script for gom."""
+    kind 'installer' means it could not be unpacked and was kept as a script for gom.
+    Raises Damaged when the archive itself is broken."""
+    try:
+        return _unpack(path, dest, cancelled)
+    except (tarfile.TarError, zipfile.BadZipFile, EOFError, zlib.error, lzma.LZMAError, Damaged) as e:
+        why = damage_reason(e)
+        raise Damaged("%s is damaged (%s)" % (os.path.basename(path), why), why) from e
+
+
+def spoiled(e, part, path):
+    """Delete PATH, the damaged download of PART, and say whether downloading it again helps."""
+    with contextlib.suppress(OSError):
+        os.unlink(path)
+    name = os.path.basename(part["name"])
+    if part["md5"]:     # download() checked it: archive.org holds the same broken bytes
+        return Damaged("%s is damaged on archive.org itself (%s): it matches archive.org's checksum, "
+                       "so downloading it again will not help" % (name, e.reason),
+                       e.reason, part["name"], part["md5"])
+    return Damaged("%s arrived damaged (%s) and was deleted; Install again to download it once more"
+                   % (name, e.reason), e.reason, part["name"])
+
+
+def zstd_done(z, result):
+    """RESULT, once the zstd process Z, its output read to the end, says the data was whole."""
+    if z.wait() != 0:
+        raise Damaged("zstd found it broken")
+    return result
+
+
+def _unpack(path, dest, cancelled):
     low = path.lower()
     if low.endswith((".sh", ".run")):
         arcsz = yad_payload_size(path)
@@ -1265,10 +1839,11 @@ def unpack(path, dest, cancelled):
                         raise ValueError("zstd is not installed")
                     z = subprocess.Popen(["zstd", "-dcq"], stdin=f, stdout=subprocess.PIPE)
                     try:
-                        return "yad", extract_tar(z.stdout, dest, cancelled)
+                        return "yad", zstd_done(z, extract_tar(z.stdout, dest, cancelled))
                     finally:
                         z.kill()
                         z.wait()
+                        z.stdout.close()
                 return "yad", extract_tar(f, dest, cancelled)
         if zipfile.is_zipfile(path):
             return "gog", extract_zip(path, dest, ("data/noarch/game/", "data/noarch/"), cancelled)
@@ -1283,10 +1858,11 @@ def unpack(path, dest, cancelled):
         with open(path, "rb") as f:
             z = subprocess.Popen(["zstd", "-dcq"], stdin=f, stdout=subprocess.PIPE)
             try:
-                return "tar", extract_tar(z.stdout, dest, cancelled)
+                return "tar", zstd_done(z, extract_tar(z.stdout, dest, cancelled))
             finally:
                 z.kill()
                 z.wait()
+                z.stdout.close()
     with open(path, "rb") as f:
         return "tar", extract_tar(f, dest, cancelled)
 
@@ -1314,41 +1890,243 @@ def folder_name(title, games_dir):
     return name
 
 
-def install_archive_item(item, payload, games_dir, gom, progress, cancelled):
-    """Download PAYLOAD of archive ITEM and unpack it into GAMES_DIR/<title>. Runs on a worker
-    thread; nothing from the download is executed. Returns (game path, kind, note)."""
+def merge_into(src, dest):
+    """Move everything in SRC into DEST, replacing files of the same name, the way an add-on
+    is meant to land on its game. A link in DEST is never followed: a folder that would go
+    through one is skipped. Returns (files replaced, entries skipped)."""
+    replaced = skipped = 0
+    for name in os.listdir(src):
+        s, d = os.path.join(src, name), os.path.join(dest, name)
+        if os.path.isdir(s) and not os.path.islink(s):
+            if os.path.islink(d) or (os.path.lexists(d) and not os.path.isdir(d)):
+                skipped += 1
+            elif not os.path.lexists(d):
+                os.rename(s, d)
+            else:
+                r, k = merge_into(s, d)
+                replaced, skipped = replaced + r, skipped + k
+            continue
+        if os.path.isdir(d) and not os.path.islink(d):
+            skipped += 1                        # a file does not replace a whole folder
+            continue
+        if os.path.lexists(d):
+            os.unlink(d)
+            replaced += 1
+        os.rename(s, d)
+    return replaced, skipped
+
+
+def addon_root(tmp, game_root):
+    """Where the files of an unpacked mod line up with its game's folder: TMP itself, or the
+    folder (one or two deep) it wraps them in, whichever shares the most names with the game."""
+    try:
+        have = {n.lower() for n in os.listdir(game_root)}
+    except OSError:
+        return tmp
+    best, score, cur = tmp, len(have & {n.lower() for n in os.listdir(tmp)}), tmp
+    for _ in range(2):
+        entries = os.listdir(cur)
+        if len(entries) != 1 or os.path.islink(os.path.join(cur, entries[0])) \
+                or not os.path.isdir(os.path.join(cur, entries[0])):
+            break
+        cur = os.path.join(cur, entries[0])
+        s = len(have & {n.lower() for n in os.listdir(cur)})
+        if s > score:
+            best, score = cur, s
+    return best
+
+
+def keep_libs(src, dest, have=None):
+    """Move the shared libraries found anywhere in SRC that the system's loader can't find into
+    DEST, each under its soname, the name programs ask for. Libraries the system has stay out,
+    so an old bundled copy never shadows a newer one. Returns the sonames kept."""
+    have = host_libs() if have is None else have
+    kept = []
+    for root, _dirs, files in os.walk(src):
+        for n in sorted(files):
+            p = os.path.join(root, n)
+            if ".so" not in n or os.path.islink(p):
+                continue
+            info = elf_needs(p)
+            if not info:
+                continue
+            soname = info[3] or n
+            if "/" in soname or soname in (".", "..") or info[0] in have.get(soname, ()) or soname in kept:
+                continue
+            os.makedirs(dest, exist_ok=True)
+            os.replace(p, os.path.join(dest, soname))
+            os.chmod(os.path.join(dest, soname), 0o755)
+            kept.append(soname)
+    return kept
+
+
+LIBS_DIR = "shelf-libs"
+GAME_MNT = "/game"                  # where gom shows the game's folder inside the sandbox
+
+
+def local_role(path):
+    """peek_zip on a downloaded file, for what the name alone could not tell."""
+    if not (path.lower().endswith((".sh", ".run", ".zip")) and zipfile.is_zipfile(path)):
+        return {}
+    with open(path, "rb") as f:
+        try:
+            return peek_zip(f)
+        except zipfile.BadZipFile:
+            return {}
+
+
+def install_archive_item(item, parts, games_dir, gom, progress, cancelled, target=None, libs_at=None,
+                         have=None):
+    """Download PARTS (payloads of archive ITEM, each with a role) and unpack them without running
+    anything from them. A part with role 'game' becomes the folder GAMES_DIR/<title>; DLC and mods
+    are unpacked over it, the libraries it lacks go to its shelf-libs/ and extras to its Extras/.
+    Without a game part they go into TARGET, the folder of an installed game, instead (its
+    libraries into LIBS_AT/shelf-libs, LIBS_AT being the folder gom starts it from). Runs on
+    a worker thread. Returns {"path": game path, "kind", "notes": [...], "added": [part names],
+    "libs": [sonames], "nogame": bool, "root": the folder everything went into, "damaged":
+    [[part name, md5]]}. A damaged add-on is left out with a note; a damaged game, or add-ons
+    that are all damaged, raise Damaged (see spoiled)."""
+    parts = list(parts)
+    main = next((p for p in parts if p["role"] == "game"), None)
+    if main is None and not target:
+        raise ValueError("there is no game among the downloads to put them into")
     os.makedirs(games_dir, exist_ok=True)
-    need = payload["size"] * (1 if payload["name"].lower().endswith((".sh", ".run")) else 2) + (64 << 20)
-    free = shutil.disk_usage(games_dir).free
     downloads = os.path.join(games_dir, ".downloads", item["id"])
     os.makedirs(downloads, exist_ok=True)
-    part = os.path.join(downloads, os.path.basename(payload["name"]))
-    have = os.path.getsize(part) if os.path.exists(part) else 0
-    if free + have < need:
+    files, seen = [], set()
+    for i, p in enumerate(parts):           # english/setup.sh and russian/setup.sh: one file each
+        base = os.path.basename(p["name"])
+        files.append(os.path.join(downloads, base) if base not in seen else
+                     os.path.join(downloads, str(i), base))
+        seen.add(base)
+        os.makedirs(os.path.dirname(files[-1]), exist_ok=True)
+    have_bytes = sum(os.path.getsize(f) for f in files if os.path.exists(f))
+    need = sum(p["size"] * (1 if p["name"].lower().endswith((".sh", ".run")) else 2) for p in parts) + (64 << 20)
+    free = shutil.disk_usage(games_dir).free
+    if free + have_bytes < need:
         raise ValueError("not enough disk space in %s: %s free, about %s needed"
-                         % (short_path(games_dir), fmt_size(free), fmt_size(need - have)))
-    download(ia_file_url(item["id"], payload["name"]), part, payload["size"], payload["md5"],
-             progress, cancelled)
-    name = folder_name(item["title"], games_dir)
-    stage = os.path.join(games_dir, "." + name + ".partial")
-    os.makedirs(stage)
+                         % (short_path(games_dir), fmt_size(free), fmt_size(need - have_bytes)))
+    total, base = sum(p["size"] for p in parts), 0
+    for p, f in zip(parts, files):
+        download(ia_file_url(item["id"], p["name"]), f, p["size"], p["md5"],
+                 lambda st, done, _t, b=base: progress(st, b + done, total), cancelled)
+        base += p["size"]
+    if main is not None:
+        inside = local_role(files[parts.index(main)])
+        if inside.get("role") == "dlc" and not target:
+            raise ValueError("%s is an add-on for %s, not a game. Install %s first, then add this to it."
+                             % (inside.get("ptitle") or os.path.basename(main["name"]), inside["for"],
+                                inside["for"]))
+        if inside.get("role") == "dlc":
+            main = None
+
+    notes, added, skipped, kind, damaged = [], [], 0, "addon", []    # damaged: [Damaged]
+    if main is not None:
+        name = folder_name(item["title"], games_dir)
+        root = os.path.join(games_dir, "." + name + ".partial")
+        os.makedirs(root)
+    else:
+        root = target
     try:
-        progress("unpack", 0, 0)
-        kind, skipped = unpack(part, stage, cancelled)
-        flatten(stage)
-        final = os.path.join(games_dir, name)
-        os.rename(stage, final)
+        if main is not None:
+            progress("unpack", 0, 0)
+            try:
+                kind, skipped = unpack(files[parts.index(main)], root, cancelled)
+            except Damaged as e:
+                raise spoiled(e, main, files[parts.index(main)]) from e
+            flatten(root)
+            added.append(main["name"])
+            if kind == "installer" and len(parts) > 1:
+                notes.append("the add-ons were left out: the game's download is an installer shelf "
+                             "cannot unpack, so there is no game folder to put them in yet")
+        libs_src = []
+        for p, f in zip(parts, files):
+            if p is main or kind == "installer":
+                continue
+            progress("unpack", 0, 0)
+            tmp = tempfile.mkdtemp(prefix=".addon-", dir=games_dir)
+            try:
+                try:
+                    k, s = unpack(f, tmp, cancelled)
+                except Damaged as e:
+                    damaged.append(spoiled(e, p, f))
+                    notes.append("%s was left out: %s" % (payload_label(p), damaged[-1]))
+                    continue
+                skipped += s
+                if k == "installer":
+                    notes.append("%s is an installer shelf cannot unpack; it was left out"
+                                 % os.path.basename(p["name"]))
+                    continue
+                if p["role"] == "libs":
+                    libs_src.append(tmp)
+                    tmp = None
+                elif p["role"] == "extra":
+                    flatten(tmp)
+                    extras = os.path.join(root, "Extras")
+                    os.makedirs(extras, exist_ok=True)
+                    stem = re.sub(r"\.(tar\.\w+|tgz|txz|tar|zip|7z|sh|run)$", "", os.path.basename(p["name"]), flags=re.I)
+                    os.rename(tmp, os.path.join(extras, folder_name(stem, extras)))
+                    tmp = None
+                else:                           # dlc and mods: over the game
+                    src = tmp if k == "gog" else addon_root(tmp, root)
+                    r, s = merge_into(src, root)
+                    skipped += s
+                    if r:
+                        notes.append("%s replaced %d file%s" % (payload_label(p), r, "" if r == 1 else "s"))
+                added.append(p["name"])
+            finally:
+                if tmp:
+                    shutil.rmtree(tmp, ignore_errors=True)
+        path, nogame = root, False
+        if kind == "installer":
+            path = os.path.join(root, os.path.basename(files[parts.index(main)]))
+        elif main is not None:
+            hit = find_game(gom, root)
+            path, nogame = (hit[0] if hit else root), hit is None
+        libs = []
+        try:
+            for tmp in libs_src:
+                at = libs_at if main is None and libs_at else game_dir(path)
+                libs += keep_libs(tmp, os.path.join(at, LIBS_DIR), have)
+        finally:
+            for tmp in libs_src:
+                shutil.rmtree(tmp, ignore_errors=True)
+        if libs_src and not libs:
+            notes.append("your system has every library the download offered, so none were kept")
+        if main is not None:
+            final = os.path.join(games_dir, name)
+            os.rename(root, final)
+            path = final + path[len(root):]
+            root = final
     except BaseException:
-        shutil.rmtree(stage, ignore_errors=True)
+        if main is not None:
+            shutil.rmtree(root, ignore_errors=True)
         raise
     shutil.rmtree(downloads, ignore_errors=True)
     with contextlib.suppress(OSError):
         os.rmdir(os.path.join(games_dir, ".downloads"))
-    note = "%d unsafe entr%s skipped" % (skipped, "y" if skipped == 1 else "ies") if skipped else ""
-    if kind == "installer":
-        return os.path.join(final, os.path.basename(part)), kind, note
-    hit = find_game(gom, final)
-    return (hit[0] if hit else final), kind, note
+    if skipped:
+        notes.insert(0, "%d unsafe entr%s skipped" % (skipped, "y" if skipped == 1 else "ies"))
+    if main is None and not added and damaged:     # nothing went into the game
+        damaged[0].more = damaged[1:]
+        raise damaged[0]
+    return {"path": path, "kind": kind, "notes": notes, "added": added, "libs": libs,
+            "nogame": nogame and main is not None, "root": root,
+            "damaged": [[e.part, e.md5] for e in damaged]}
+
+
+def with_libs_env(env):
+    """The game's environment list with shelf-libs/ on the loader's path (inside gom, the
+    game's folder is /game)."""
+    want = "%s/%s" % (GAME_MNT, LIBS_DIR)
+    out, done = [], False
+    for kv in env or []:
+        if kv.startswith("LD_LIBRARY_PATH="):
+            paths = kv.split("=", 1)[1].split(":")
+            kv = "LD_LIBRARY_PATH=" + ":".join([want] + [p for p in paths if p and p != want])
+            done = True
+        out.append(kv)
+    return out if done else out + ["LD_LIBRARY_PATH=" + want]
 
 
 # ------------------------------------------------------------------ icon ("Held Light", see art/)
@@ -2117,14 +2895,17 @@ class ArchiveCard(Card):
 
 
 class ArchivePane(Gtk.ScrolledWindow):
-    """Right-hand panel for an archive game: picture, size, what gets downloaded, Install."""
+    """Right-hand panel for an archive item: picture, what is in it, what gets downloaded, and
+    the button that installs it (or adds its add-ons to the game already installed)."""
 
     WIDTH = DetailsPane.WIDTH
 
     def __init__(self, actions):
         super().__init__(hscrollbar_policy=Gtk.PolicyType.NEVER)
-        self.actions = actions          # install(ident, payload), cancel(ident), library(ident), web(ident)
-        self.item, self.payloads, self.logo_for = None, [], None
+        self.actions = actions      # install(ident, choice), cancel(ident), library(ident, gid), web(ident)
+        self.item, self.logo_for = None, None
+        self.cands, self.sig, self.main, self.ticked, self.touched = [], None, None, set(), False
+        self.installed, self.ready, self.busy = {"files": {}, "added": set()}, False, False
         self.set_size_request(self.WIDTH + 48, -1)
         self.set_propagate_natural_width(False)
         self.set_hexpand(False)
@@ -2169,22 +2950,141 @@ class ArchivePane(Gtk.ScrolledWindow):
         for w in self.box.get_children():
             w.set_visible(w is self.blank)
 
+    # what the user picked
+
+    def games(self):
+        return [c for c in self.cands if c["role"] == "game"]
+
+    def installed_gid(self, c):
+        """The library game that came from download C, if any. Games installed by shelf 1.0
+        don't name their download: they count for the item's main game."""
+        files = self.installed["files"]
+        if c is None:
+            return None
+        if c["name"] in files:
+            return files[c["name"]]
+        if "" in files and (c is default_choice(self.cands)[0] or len(self.games()) == 1):
+            return files[""]
+        return None
+
+    def chosen(self):
+        """(game or None, [ticked add-ons and extras that are not in the game already])."""
+        main = next((c for c in self.games() if c["name"] == self.main), None)
+        installed = self.installed_gid(main)
+        extra = [c for c in self.cands if c["role"] != "game" and c["name"] in self.ticked
+                 and not (installed and c["name"] in self.installed["added"])]
+        return main, extra
+
     def on_go(self):
         if not self.item:
             return
-        label_ = self.go.get_label()
-        if label_ == "Cancel":
+        if self.busy:
             self.actions["cancel"](self.item["id"])
-        elif label_ == "Open in library":
-            self.actions["library"](self.item["id"])
+            return
+        main, extra = self.chosen()
+        gid = self.installed_gid(main)
+        if gid and not extra:
+            self.actions["library"](self.item["id"], gid)
         else:
-            chosen = next((p for rb, p in self.payloads if rb.get_active()), None)
-            self.actions["install"](self.item["id"], chosen)
+            self.actions["install"](self.item["id"], {"main": None if gid else main, "parts": extra,
+                                                      "target": gid, "game": main})
 
-    def payload_toggled(self):
-        chosen = next((p for rb, p in self.payloads if rb.get_active()), None)
-        if chosen and self.go.get_label().startswith("Install"):
-            self.go.set_label("Install · %s" % fmt_size(chosen["size"]))
+    def set_main(self, name, rb):
+        if rb.get_active() and name != self.main:
+            self.main, self.touched = name, True
+            main = next((c for c in self.games() if c["name"] == name), None)
+            if main:                    # DLC follow the game: another language, other DLC
+                roles = {c["name"]: c["role"] for c in self.cands}
+                self.ticked = {n for n in self.ticked if roles.get(n) in ("mod", "extra")}
+                self.ticked |= {c["name"] for c in self.cands
+                                if c["role"] in ("dlc", "libs") and belongs_to(c, main)}
+                self.build_files()
+            self.update_button()
+
+    def set_ticked(self, name, cb):
+        (self.ticked.add if cb.get_active() else self.ticked.discard)(name)
+        self.touched = True
+        self.update_button()
+
+    def build_files(self):
+        for c in self.files.get_children():
+            self.files.remove(c)
+        games = self.games()
+        group = None
+        if len(games) > 1:
+            self.files.pack_start(label("GAME · pick one", "d-dim"), False, False, 0)
+            for c in games:
+                text = "%s  (%s)%s" % (payload_label(c), fmt_size(c["size"]),
+                                       " · installed" if self.installed_gid(c) else "")
+                rb = Gtk.RadioButton.new_with_label_from_widget(group, text)
+                group = group or rb
+                rb.set_tooltip_text(c["name"])
+                rb.get_child().set_line_wrap(True)
+                rb.get_child().set_line_wrap_mode(Pango.WrapMode.WORD_CHAR)
+                rb.set_active(c["name"] == self.main)
+                rb.connect("toggled", lambda w, n=c["name"]: self.set_main(n, w))
+                self.files.pack_start(rb, False, False, 0)
+        main = next((c for c in games if c["name"] == self.main), None)
+        gid = self.installed_gid(main)
+        for head, roles in (("ADD-ONS", ("dlc", "mod", "libs")), ("EXTRAS · into the game's Extras folder", ("extra",))):
+            some = [c for c in self.cands if c["role"] in roles]
+            if not some:
+                continue
+            self.files.pack_start(label(head, "d-dim", wrap=True), False, False, 0)
+            for c in some:
+                done = bool(gid) and c["name"] in self.installed["added"]
+                what = ROLES[c["role"]] + (" for " + c["for"] if c.get("for") and len(games) != 1 else "")
+                text = "%s  (%s · %s)%s" % (payload_label(c), what, fmt_size(c["size"]), " · added" if done else "")
+                cb = Gtk.CheckButton(label=text)
+                cb.set_tooltip_text(c["name"])
+                cb.get_child().set_line_wrap(True)
+                cb.get_child().set_line_wrap_mode(Pango.WrapMode.WORD_CHAR)
+                cb.set_active(done or c["name"] in self.ticked)
+                cb.set_sensitive(not done)
+                cb.connect("toggled", lambda w, n=c["name"]: self.set_ticked(n, w))
+                self.files.pack_start(cb, False, False, 0)
+        self.files.show_all()
+
+    def update_button(self):
+        """Label and state of the big button, and the line under the downloads."""
+        if self.busy:
+            return
+        main, extra = self.chosen()
+        gid = self.installed_gid(main)
+        size = sum(c["size"] for c in extra) + (main["size"] if main and not gid else 0)
+        games = self.games()
+        if not self.cands:
+            self.go.set_label("Install")
+        elif main is None and not games:
+            self.go.set_label("Add to a game… · %s" % fmt_size(size) if extra else "Add to a game…")
+        elif gid and not extra:
+            self.go.set_label("Open in library")
+        elif gid:
+            self.go.set_label("Add to the game · %s" % fmt_size(size))
+        else:
+            self.go.set_label("Install · %s" % fmt_size(size) if main else "Install")
+        self.go.set_sensitive(self.ready and bool(self.cands) and (bool(main) or bool(extra) or bool(gid)))
+        many = len(self.cands) > 1
+        self.files_head.set_visible(bool(self.cands))
+        self.files.set_visible(many)
+        if not self.cands:
+            self.where.set_text("")
+        elif not games:
+            what = {"extras": "extras"}.get(self.item.get("kind"), "add-ons")
+            self.where.set_text("This item holds %s, not a game: they are unpacked over a game "
+                                "of your library that you pick." % what)
+        elif not many:
+            self.where.set_text("%s (%s), unpacked into %s/ without running anything from it."
+                                % (os.path.basename(games[0]["name"]), fmt_size(games[0]["size"]),
+                                   short_path(self.games_dir)))
+        elif gid:
+            self.where.set_text("The game is installed. Ticked add-ons are unpacked over it; extras go "
+                                "into its Extras folder.")
+        else:
+            self.where.set_text("Unpacked into %s/ without running anything from it. Add-ons go over "
+                                "the game; only the libraries your system lacks are kept." % short_path(self.games_dir))
+
+    # the side panel itself
 
     def clear_shots(self):
         self.shot_gen = getattr(self, "shot_gen", 0) + 1
@@ -2223,64 +3123,56 @@ class ArchivePane(Gtk.ScrolledWindow):
         self.cover.set_from_surface(Gdk.cairo_surface_create_from_pixbuf(small, scale, None))
         self.cover.show()
 
-    def show_item(self, item, meta, job, installed, games_dir):
-        """meta: None while loading, else {"payloads": [...], "description": str, "error": str}."""
+    def show_item(self, item, meta, job, installed, games_dir, sources=""):
+        """meta: None while loading, else {"payloads": [...], "peeking": n, "description": str,
+        "error": str}. installed: {"files": {download name or '': gid}, "added": {download names}}."""
         new = self.item is None or item["id"] != self.item["id"]
         if self.item is None:
             for w in self.box.get_children():
                 w.set_visible(w not in (self.blank, self.cover, self.progress))
-        self.item = item
+        self.item, self.games_dir, self.installed = item, games_dir, installed
         if new:
             self.cover.clear()
             self.cover.hide()
             self.logo_for = None
             self.clear_shots()
+            self.cands, self.sig, self.touched = [], None, False
         self.shots_head.set_visible(bool(self.shots.get_children()))
         self.title.set_text(item["title"])
-        self.version.set_text(" · ".join(filter(None, [item["version"], ", ".join(item["tags"])])))
-        self.facts.set_text("%s · downloaded %s times · added %s"
-                            % (fmt_size(item["size"]), "{:,}".format(item["downloads"]), item["date"]))
-        if new or not meta or len(self.payloads) != len(meta.get("payloads") or []):
-            for c in self.files.get_children():
-                self.files.remove(c)
-            self.payloads = []
-            group = None
-            cands = (meta or {}).get("payloads") or []
-            default = pick_payload(cands) or (cands[0] if cands else None)
-            for p in cands:
-                rb = Gtk.RadioButton.new_with_label_from_widget(
-                    group, "%s  (%s)" % (os.path.basename(p["name"]), fmt_size(p["size"])))
-                rb.get_child().set_line_wrap(True)
-                rb.get_child().set_line_wrap_mode(Pango.WrapMode.CHAR)
-                rb.set_active(p is default)
-                rb.connect("toggled", lambda *_: self.payload_toggled())
-                group = group or rb
-                self.payloads.append((rb, p))
-                self.files.pack_start(rb, False, False, 0)
-            self.files.show_all()
-        many = len(self.payloads) > 1
-        self.files_head.set_visible(bool(self.payloads))
-        self.files.set_visible(many)
-        if self.payloads and not many:
-            self.where.set_text("%s (%s), unpacked into %s/ without running anything from it."
-                                % (os.path.basename(self.payloads[0][1]["name"]),
-                                   fmt_size(self.payloads[0][1]["size"]), short_path(games_dir)))
-        elif many:
-            self.where.set_text("Pick one. It is unpacked into %s/ without running anything from it."
-                                % short_path(games_dir))
-        else:
-            self.where.set_text("")
+        kind = {"addon": "add-on", "extras": "extras"}.get(item.get("kind"), "")
+        self.version.set_text(" · ".join(filter(None, [kind, item["version"], ", ".join(item["tags"])])))
+        self.facts.set_text("%s · downloaded %s times · added %s%s"
+                            % (fmt_size(item["size"]), "{:,}".format(item["downloads"]), item["date"],
+                               " · from " + sources if sources else ""))
+        cands = (meta or {}).get("payloads") or []
+        sig = tuple((c["name"], c["role"], c.get("ptitle"), c.get("for")) for c in cands)
+        files_sig = tuple(sorted(installed["files"].items())) + tuple(sorted(installed["added"]))
+        if sig != self.sig or files_sig != getattr(self, "files_sig", None):
+            self.cands = cands
+            gone = self.main is not None and not any(c["name"] == self.main for c in cands)
+            if sig != self.sig and (not self.touched or gone):
+                main, self.ticked = default_choice(cands)
+                self.main = main["name"] if main else None
+                have = next((c for c in self.games() if self.installed_gid(c)), None)
+                if have and not self.installed_gid(main):     # show the installed one first
+                    self.main = have["name"]
+            self.sig, self.files_sig = sig, files_sig
+            self.build_files()
         desc = (meta or {}).get("description") or ""
         self.desc.set_text(desc[:1500] + ("…" if len(desc) > 1500 else ""))
         self.desc_head.set_visible(bool(desc))
         self.desc.set_visible(bool(desc))
 
+        bad = [os.path.basename(n) for n in (meta or {}).get("damaged") or []]
+        bad = "%s %s damaged on archive.org itself" % (", ".join(bad), "is" if len(bad) == 1 else "are") if bad else ""
+        peeking = (meta or {}).get("peeking", 0)
+        # with one download the name is enough to start; with several, wait (a few seconds) to
+        # know which is the game and which the DLC
+        self.ready = meta is not None and not meta.get("error") and not (peeking and len(cands) > 1)
         self.progress.hide()
         self.go.set_sensitive(True)
-        if installed:
-            self.go.set_label("Open in library")
-            self.state.set_text("Installed.")
-        elif job and job["stage"] in ("queued", "checking", "connect", "download", "unpack", "library"):
+        self.busy = bool(job and job["stage"] in ("queued", "checking", "connect", "download", "unpack", "library"))
+        if self.busy:
             self.go.set_label("Cancel")
             self.progress.show()
             if job["stage"] == "download" and job["total"]:
@@ -2300,21 +3192,24 @@ class ArchivePane(Gtk.ScrolledWindow):
                                         }.get(job["stage"], job["stage"]))
             self.state.set_text("")
         else:
-            chosen = next((p for rb, p in self.payloads if rb.get_active()), None)
-            self.go.set_label("Install · %s" % fmt_size(chosen["size"]) if chosen else "Install")
-            self.go.set_sensitive(meta is not None and not meta.get("error") and bool(self.payloads))
+            self.update_button()
             if meta is None:
                 self.state.set_text("Reading the file list…")
             elif meta.get("error"):
                 self.state.set_text("Could not read the file list: %s" % meta["error"])
-            elif not self.payloads:
-                self.state.set_text("This item has no game download shelf knows how to unpack.")
+            elif not cands and bad:
+                self.state.set_text("Nothing here can be installed: %s, and downloading it again "
+                                    "will not help." % bad)
+            elif not cands:
+                self.state.set_text("This item has no download shelf knows how to unpack.")
+            elif peeking and len(cands) > 1:
+                self.state.set_text("Looking inside the downloads to tell the game from its add-ons…")
             elif job and job["stage"] == "failed":
                 self.state.set_text("Last try failed: %s" % job["error"])
             elif job and job["stage"] == "cancelled":
                 self.state.set_text("Stopped. Install again to continue where it stopped.")
             else:
-                self.state.set_text("")
+                self.state.set_text(bad + ", so it is left out." if bad else "")
         self.state.set_visible(bool(self.state.get_text()))
 
 
@@ -2365,6 +3260,99 @@ def pick_one(parent, title, note, options, ok_label="Use this one"):
     choice = next((o for rb, o in buttons if rb.get_active()), None)
     d.destroy()
     return choice if r == Gtk.ResponseType.OK else None
+
+
+def game_labels(games):
+    """Titles to choose from; two games of the same title are told apart by their folder."""
+    titles = [g["title"] for g in games]
+    return [t if titles.count(t) == 1 else "%s — %s" % (t, short_path(game_dir(g["path"])))
+            for t, g in zip(titles, games)]
+
+
+class SourcesDialog(Gtk.Dialog):
+    """Which archive.org searches the Archive view lists, and the user's own ones."""
+
+    def __init__(self, parent, settings):
+        super().__init__(title="Archive sources", transient_for=parent, modal=True)
+        dialog_buttons(self, "Save")
+        self.set_default_size(620, -1)
+        self.on = dict(settings.get("sources") or {})
+        self.custom = [dict(s) for s in source_list(settings) if s not in SOURCES]
+        box = self.get_content_area()
+        box.set_spacing(8)
+        box.set_property("margin", 22)
+        box.pack_start(label("Archive sources", "d-section"), False, False, 0)
+        note = label("Each source is an archive.org search. Games found by several sources are listed "
+                     "once. Only the titles of the search results are fetched.", "hint", wrap=True)
+        note.set_max_width_chars(70)
+        box.pack_start(note, False, False, 4)
+        self.rows = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2)
+        box.pack_start(self.rows, False, False, 0)
+        box.pack_start(label("ADD A SOURCE", "d-head"), False, False, 0)
+        hint = label("An archive.org link or identifier (a collection, or one item), or a search such as "
+                     "subject:\"linux game\" AND year:[2000 TO 2010]", "hint", wrap=True, selectable=True)
+        hint.set_max_width_chars(70)
+        box.pack_start(hint, False, False, 0)
+        add = Gtk.Box(spacing=6)
+        self.name = Gtk.Entry(placeholder_text="Name", width_chars=14)
+        self.query = Gtk.Entry(placeholder_text="Link, identifier or search", hexpand=True)
+        self.query.get_style_context().add_class("mono")
+        self.query.connect("activate", lambda *_: self.add())
+        btn = Gtk.Button(label="Add")
+        btn.connect("clicked", lambda *_: self.add())
+        for w in (self.name, self.query, btn):
+            add.pack_start(w, w is self.query, w is self.query, 0)
+        box.pack_start(add, False, False, 0)
+        self.error = label("", "hint", wrap=True)
+        box.pack_start(self.error, False, False, 0)
+        self.fill()
+        self.show_all()
+
+    def fill(self):
+        for c in self.rows.get_children():
+            self.rows.remove(c)
+        for s in list(SOURCES) + self.custom:
+            row = Gtk.Box(spacing=8)
+            cb = Gtk.CheckButton(label=s["name"])
+            cb.set_active(self.on.get(s["id"], True))
+            cb.connect("toggled", lambda w, k=s["id"]: self.on.__setitem__(k, w.get_active()))
+            q = label(s["query"], "hint")
+            q.set_ellipsize(Pango.EllipsizeMode.END)
+            q.set_tooltip_text(s["query"])
+            row.pack_start(cb, False, False, 0)
+            row.pack_start(q, True, True, 0)
+            if s not in SOURCES:
+                rm = Gtk.Button(label="Remove")
+                rm.get_style_context().add_class("flat")
+                rm.connect("clicked", lambda _b, k=s["id"]: self.remove(k))
+                row.pack_end(rm, False, False, 0)
+            self.rows.pack_start(row, False, False, 0)
+        self.rows.show_all()
+
+    def add(self):
+        query = source_from_text(self.query.get_text())
+        if not query:
+            self.error.set_text("That is not an archive.org link, identifier or search.")
+            return
+        if any(s["query"] == query for s in list(SOURCES) + self.custom):
+            self.error.set_text("That source is in the list already.")
+            return
+        name = self.name.get_text().strip() or self.query.get_text().strip().rstrip("/").split("/")[-1][:40]
+        sid = "u" + hashlib.sha1(query.encode()).hexdigest()[:10]
+        self.custom.append({"id": sid, "name": name, "query": query})
+        self.on[sid] = True
+        self.name.set_text("")
+        self.query.set_text("")
+        self.error.set_text("")
+        self.fill()
+
+    def remove(self, sid):
+        self.custom = [s for s in self.custom if s["id"] != sid]
+        self.on.pop(sid, None)
+        self.fill()
+
+    def result(self):
+        return self.on, self.custom
 
 
 def choose_file(parent, title, action, start=None, images=False):
@@ -3278,7 +4266,8 @@ class Shelf(Gtk.Window):
         self.details_item.set_active(self.settings["details"])
         self.details_item.connect("toggled", lambda i: self.set_details(i.get_active()))
         items = [("Import games…", self.import_games), ("Add a game…", self.add_game),
-                 ("Where archive games go…", lambda: self.choose_games_dir()), None,
+                 ("Where archive games go…", lambda: self.choose_games_dir()),
+                 ("Archive sources…", lambda: self.edit_sources()), None,
                  self.online_item, self.details_item, None,
                  ("Keyboard shortcuts", lambda: show_keys(self)),
                  ("Open the shelf folder", lambda: self.open_path(SHELF))]
@@ -3579,7 +4568,7 @@ class Shelf(Gtk.Window):
     def build_archive(self):
         """Archive state, its bar, grid and side panel. Called once from __init__."""
         self.catalog, self.catalog_by_id, self.catalog_time = [], {}, 0.0
-        self.catalog_loading = False
+        self.catalog_entries, self.catalog_loading, self.catalog_again = {}, False, False
         self.acards, self.ia_meta, self.ia_logo = {}, {}, {}
         self.jobs, self.job_queue, self.job_thread = {}, queue.Queue(), None
         self.thumbs = ThumbLoader(self.on_thumb)
@@ -3601,6 +4590,12 @@ class Shelf(Gtk.Window):
             bar.pack_end(b, False, False, 0)
             self.asort_buttons[key] = b
         bar.pack_end(label("Sort", "bar-label"), False, False, 0)
+        self.source_btn = Gtk.MenuButton(label="All sources")
+        self.source_btn.get_style_context().add_class("tab")
+        self.source_btn.set_margin_end(18)
+        self.source_btn.set_popup(self.build_source_menu())
+        bar.pack_end(self.source_btn, False, False, 0)
+        bar.pack_end(label("From", "bar-label"), False, False, 0)
         self.archive_bar = bar
 
         self.aflow = Gtk.FlowBox(valign=Gtk.Align.START, homogeneous=True, max_children_per_line=60,
@@ -3632,8 +4627,51 @@ class Shelf(Gtk.Window):
         self.archive_body.add_named(msg, "msg")
         self.apane = ArchivePane({
             "install": self.start_install, "cancel": self.cancel_install,
-            "library": lambda ident: self.show_in_library(ident),
+            "library": lambda ident, gid=None: self.show_in_library(ident, gid),
             "web": lambda ident: self.open_uri("%s/details/%s" % (ARCHIVE_URL, ident))})
+
+    # -------------------------------------------------- sources
+
+    def build_source_menu(self):
+        """Show one source or all of them; the counts are of what is listed now."""
+        m = Gtk.Menu()
+        counts = {}
+        for item in self.catalog:
+            for sid in item.get("src") or []:
+                counts[sid] = counts.get(sid, 0) + 1
+        group = None
+        for sid, name in [("all", "All sources")] + [(s["id"], s["name"]) for s in enabled_sources(self.settings)]:
+            n = len(self.catalog) if sid == "all" else counts.get(sid, 0)
+            mi = Gtk.RadioMenuItem.new_with_label_from_widget(group, "%s  (%d)" % (name, n) if self.catalog else name)
+            group = group or mi
+            mi.set_active(self.settings["archive_source"] == sid)
+            mi.connect("toggled", lambda w, k=sid: w.get_active() and self.set_archive_opt("archive_source", k))
+            m.append(mi)
+        m.append(Gtk.SeparatorMenuItem())
+        edit = Gtk.MenuItem(label="Sources…")
+        edit.connect("activate", lambda *_: self.edit_sources())
+        m.append(edit)
+        m.show_all()
+        return m
+
+    def mark_source(self):
+        sid = self.settings["archive_source"]
+        names = {s["id"]: s["name"] for s in enabled_sources(self.settings)}
+        if sid != "all" and sid not in names:
+            sid = self.settings["archive_source"] = "all"
+        self.source_btn.set_label(names.get(sid, "All sources"))
+
+    def edit_sources(self):
+        d = SourcesDialog(self, self.settings)
+        if d.run() == Gtk.ResponseType.OK:
+            self.settings["sources"], self.settings["custom_sources"] = d.result()
+            self.settings.save()
+            self.mark_source()
+            self.ensure_catalog()
+            self.set_catalog(self.catalog_entries)
+        d.destroy()
+
+    # -------------------------------------------------- the list
 
     def set_view(self, view):
         self.settings["view"] = view
@@ -3662,40 +4700,68 @@ class Shelf(Gtk.Window):
             for k, b in group.items():
                 (b.get_style_context().add_class if k == self.settings[key]
                  else b.get_style_context().remove_class)("active")
+        self.mark_source()
 
     def ensure_catalog(self, force=False):
-        if not self.catalog:
-            items, t = load_catalog()
-            if items:
-                self.set_catalog(items, t)
-        if self.catalog_loading or not (force or not self.catalog
-                                        or time.time() - self.catalog_time > CATALOG_MAX_AGE):
+        if not self.catalog_entries:
+            entries = load_catalog()
+            if entries:
+                self.set_catalog(entries)
+        if self.catalog_loading:
+            self.catalog_again = self.catalog_again or force
+            return
+        todo = stale_sources(self.catalog_entries, enabled_sources(self.settings), force)
+        if not todo:
             return
         self.catalog_loading = True
         if not self.catalog:
-            self.archive_message("Reading the game list from archive.org…", "")
-        spawn(fetch_catalog, self.got_catalog)
+            self.archive_message("Reading the game lists from archive.org…", "")
 
-    def got_catalog(self, items, err):
+        def fetch():
+            got = {}
+            for s in todo:
+                try:
+                    got[s["id"]] = {"query": s["query"], "fetched": time.time(), "items": fetch_catalog(s["query"])}
+                except Exception as e:      # noqa: BLE001  one source down must not hide the others
+                    got[s["id"]] = e
+            return got
+        spawn(fetch, lambda got, err: self.got_catalog(todo, got or {}, err))
+
+    def got_catalog(self, todo, got, err):
         self.catalog_loading = False
-        if err or not items:
-            why = "Could not read the game list from archive.org: %s" % (err or "it came back empty")
+        names = {s["id"]: s["name"] for s in todo}
+        failed = ["%s: %s" % (names[sid], e) for sid, e in got.items() if isinstance(e, Exception)]
+        if err:
+            failed.append(str(err))
+        for sid, e in got.items():
+            if not isinstance(e, Exception):
+                self.catalog_entries[sid] = e
+        if any(not isinstance(e, Exception) for e in got.values()):
+            with contextlib.suppress(OSError):
+                save_catalog(self.catalog_entries)
+            self.set_catalog(self.catalog_entries)
+        if failed:
+            why = "Could not read the game list from archive.org (%s)" % "; ".join(failed)
             if self.catalog:
                 self.say(why, 12, error=True)
             else:
                 self.archive_message("The archive is out of reach.", why)
-            return
-        with contextlib.suppress(OSError):
-            save_catalog(items)
-        self.set_catalog(items, time.time())
+        elif not self.catalog:
+            self.archive_message("Nothing here", "The sources you picked list no games.")
+        if self.catalog_again:
+            self.catalog_again = False
+            self.ensure_catalog(force=True)
 
     def archive_message(self, title, hint):
         self.amsg.set_text(title)
         self.astatus.set_text(hint)
         self.archive_body.set_visible_child_name("msg")
 
-    def set_catalog(self, items, fetched):
-        self.catalog, self.catalog_time = items, fetched
+    def set_catalog(self, entries):
+        self.catalog_entries = entries
+        items = merge_catalog(entries, enabled_sources(self.settings))
+        self.catalog = items
+        self.catalog_time = min((e["fetched"] for e in entries.values()), default=0.0)
         self.catalog_by_id = {i["id"]: i for i in items}
         for ident in [i for i in self.acards if i not in self.catalog_by_id]:
             self.aflow.remove(self.acards.pop(ident))
@@ -3704,21 +4770,40 @@ class Shelf(Gtk.Window):
             if c is None:
                 c = self.acards[item["id"]] = ArchiveCard(item, self.settings["zoom"])
                 self.aflow.add(c)
+            c.item = item
             self.refresh_archive_card(item["id"])
-        self.archive_body.set_visible_child_name("grid")
+        if items:
+            self.archive_body.set_visible_child_name("grid")
+        self.source_btn.set_popup(self.build_source_menu())
         self.apply_view()
 
     def installed_map(self):
         return {g["archive"]: g["id"] for g in self.lib.games if g.get("archive")}
 
+    def installed_for(self, ident):
+        """{"files": {download name ('' for shelf 1.0 installs): gid}, "added": {download names}}."""
+        files, added = {}, set()
+        for g in self.lib.games:
+            if g.get("archive") == ident:
+                files[g.get("archive_file") or ""] = g["id"]
+                added |= set(g.get("archive_parts") or [])
+        return {"files": files, "added": added}
+
+    def archive_history(self, ident):
+        """What the history remembers of the games once installed from item IDENT."""
+        hits = [v for k, v in self.lib.history.items()
+                if k == "archive:" + ident or k.startswith("archive:%s/" % ident)]
+        return max(hits, key=lambda h: h.get("playtime") or 0) if hits else None
+
     def archive_meta(self, item, installed):
         job = self.jobs.get(item["id"])
-        base = fmt_size(item["size"]) + (" · " + item["tags"][0] if item["tags"] else "")
+        kind = {"addon": "add-on", "extras": "extras"}.get(item.get("kind"))
+        base = fmt_size(item["size"]) + (" · " + kind if kind else " · " + item["tags"][0] if item["tags"] else "")
         if item["id"] in installed:
             g = self.lib.get(installed[item["id"]])
             played = g and g.get("playtime")
             return ("installed · played %s" % fmt_duration(played) if played else "installed · " + base), None
-        old = self.lib.history.get("archive:" + item["id"])
+        old = self.archive_history(item["id"])
         if job:
             st = job["stage"]
             if st == "download" and job["total"]:
@@ -3753,14 +4838,16 @@ class Shelf(Gtk.Window):
     def archive_filter(self, card):
         item, tab = card.item, self.settings["archive_tab"]
         installed = self._installed_cache
+        src = self.settings["archive_source"]
+        if src != "all" and src not in (item.get("src") or []):
+            return False
         if tab == "new" and item["id"] in installed:
             return False
         if tab == "installed" and item["id"] not in installed:
             return False
         if tab == "downloads" and item["id"] not in self.jobs:
             return False
-        if tab == "history" and item["id"] not in installed and \
-                "archive:" + item["id"] not in self.lib.history:
+        if tab == "history" and item["id"] not in installed and not self.archive_history(item["id"]):
             return False
         q = self.search.get_text().strip().casefold()
         if q:
@@ -3793,15 +4880,16 @@ class Shelf(Gtk.Window):
             self.count.set_text("")
             return
         shown = sum(1 for c in self.acards.values() if self.archive_filter(c))
-        total = len(self.catalog)
-        if shown == total:
-            self.count.set_text("%d games · %s" % (total, fmt_size(sum(i["size"] for i in self.catalog))))
+        src = self.settings["archive_source"]
+        listed = [i for i in self.catalog if src == "all" or src in i["src"]]
+        if shown == len(listed):
+            self.count.set_text("%d games · %s" % (len(listed), fmt_size(sum(i["size"] for i in listed))))
         else:
-            self.count.set_text("%d of %d" % (shown, total))
+            self.count.set_text("%d of %d" % (shown, len(listed)))
         if shown:
             self.archive_body.set_visible_child_name("grid")
         else:
-            self.archive_message("Nothing here", "No archive game matches the search or this tab.")
+            self.archive_message("Nothing here", "No archive game matches the search, this tab or this source.")
         self.queue_visible_thumbs()
 
     def queue_visible_thumbs(self):
@@ -3836,6 +4924,8 @@ class Shelf(Gtk.Window):
         sel = self.aflow.get_selected_children()
         return sel[0].gid if sel else None
 
+    # -------------------------------------------------- one item: what is in it
+
     def on_archive_selection(self):
         ident = self.archive_selected()
         if not ident:
@@ -3849,6 +4939,7 @@ class Shelf(Gtk.Window):
             self.load_shots(ident)
 
     def got_metadata(self, ident, res, err):
+        item = self.catalog_by_id.get(ident) or {}
         if err or not isinstance(res, dict) or not res.get("files"):
             self.ia_meta[ident] = {"error": str(err or "the item is empty or dark"), "payloads": []}
         else:
@@ -3859,16 +4950,52 @@ class Shelf(Gtk.Window):
             shots = sorted(f["name"] for f in res["files"]
                            if f.get("source") == "original" and "screenshot" in (f.get("name") or "").lower()
                            and (f.get("name") or "").lower().endswith((".jpg", ".jpeg", ".png", ".webp")))
-            self.ia_meta[ident] = {"payloads": payload_candidates(res["files"]),
+            files, gone = drop_damaged(ident, res["files"], load_damaged())
+            payloads = payload_candidates(files, item.get("kind", "game"))
+            self.ia_meta[ident] = {"payloads": payloads, "peeking": 0, "damaged": gone,
                                    "description": strip_html(str(desc)), "logo": logo_file(res["files"]),
                                    "shots": shots[:3]}
             logo = self.ia_meta[ident]["logo"]
             if logo and ident not in self.ia_logo:
                 spawn(lambda: pixbuf_from_bytes(http_get(ia_file_url(ident, logo), MAX_DOWNLOAD, True)),
                       lambda pb, e, i=ident: self.got_logo(i, pb))
+            self.peek_downloads(ident)
         if self.archive_selected() == ident:
             self.update_archive_pane()
             self.load_shots(ident)
+
+    def peek_downloads(self, ident):
+        """Read the table of contents of each zip-like download whose name says nothing but
+        'game' (16 at most, 8 at a time) to tell games from DLC; the panel waits for them when
+        there is a choice to make."""
+        meta = self.ia_meta[ident]
+        todo = [c for c in meta["payloads"] if can_peek(c) and payload_role(c["name"])[0] == "game"][:16]
+        meta["peeking"] = len(todo)
+        lanes = [todo[i::8] for i in range(8)]
+
+        def lane(cs):
+            out = []
+            for c in cs:
+                try:
+                    out.append((c, peek_payload(ident, c)))
+                except Exception:       # noqa: BLE001  can't look inside: the name will do
+                    out.append((c, {}))
+            return out
+        for cs in lanes:
+            if cs:
+                spawn(lane, lambda res, err, n=len(cs): self.got_peeks(ident, res or [], n), cs)
+
+    def got_peeks(self, ident, res, n):
+        meta = self.ia_meta.get(ident)
+        if not meta:
+            return
+        for c, found in res:
+            if found.get("role"):
+                c.update(found, sure=True)
+        meta["peeking"] = max(0, meta["peeking"] - n)
+        classify_payloads(meta["payloads"], (self.catalog_by_id.get(ident) or {}).get("kind", "game"))
+        if self.archive_selected() == ident:
+            self.update_archive_pane()
 
     def load_shots(self, ident):
         """Screenshots go straight into the panel; nothing is kept once another game is picked."""
@@ -3893,10 +5020,12 @@ class Shelf(Gtk.Window):
         if not item:
             self.apane.show_none()
             return
-        installed = ident in self.installed_map()
-        self.apane.show_item(item, self.ia_meta.get(ident), self.jobs.get(ident), installed, self.games_dir())
-        old = self.lib.history.get("archive:" + ident)
-        if old and not installed and not self.apane.state.get_text():
+        installed = self.installed_for(ident)
+        names = {s["id"]: s["name"] for s in source_list(self.settings)}
+        self.apane.show_item(item, self.ia_meta.get(ident), self.jobs.get(ident), installed, self.games_dir(),
+                             ", ".join(names.get(s, s) for s in item.get("src") or []))
+        old = self.archive_history(ident)
+        if old and not installed["files"] and not self.apane.state.get_text():
             self.apane.state.set_text(
                 "You had this installed%s%s. Installing it again brings that back." % (
                     " until %s" % fmt_date(old["removed"]) if old.get("removed") else "",
@@ -3912,8 +5041,8 @@ class Shelf(Gtk.Window):
         if gid:
             self.show_in_library(ident)
 
-    def show_in_library(self, ident):
-        gid = self.installed_map().get(ident)
+    def show_in_library(self, ident, gid=None):
+        gid = gid or self.installed_map().get(ident)
         self.set_view("library")
         if gid:
             self.set_tab("all")
@@ -3938,22 +5067,73 @@ class Shelf(Gtk.Window):
 
     # -------------------------------------------------- installing from the archive
 
-    def start_install(self, ident, payload):
+    def addon_target(self, g):
+        """(folder add-ons are unpacked over, folder gom starts the game from) for library game
+        G, or None when it is still an installer."""
+        if os.path.isfile(g["path"]) and is_installer(g["path"]):
+            return None
+        start = game_dir(g["path"])
+        root = self.installed_root(g)
+        if g.get("archive") and not root:          # shared folder: the start folder is the game
+            root = start
+        return (root or start), start
+
+    def pick_target(self, item, cands):
+        """Ask which library game an add-on item goes into. The game a DLC names, or the one
+        whose title is most like the item's, comes first."""
+        want = next((c["for"] for c in cands if c.get("for")), "") or item["title"]
+        games = sorted((g for g in self.lib.games if self.addon_target(g)),
+                       key=lambda g: (-difflib.SequenceMatcher(None, norm(want), norm(g["title"])).ratio(),
+                                      sort_key(g["title"])))
+        if not games:
+            self.say("Your library has no installed game to add %s to." % item["title"], 12, error=True)
+            return None
+        games = games[:12]
+        names = game_labels(games)
+        i = pick_one(self, "Add %s to which game?" % item["title"],
+                     "Its files are unpacked over the game's folder; files with the same name are replaced. "
+                     "Nothing from it is run.", names, ok_label="Add to this game")
+        return None if i is None else games[names.index(i)]["id"]
+
+    def start_install(self, ident, choice):
         item = self.catalog_by_id.get(ident)
-        if not item or not payload:
+        if not item or not choice:
             return
         job = self.jobs.get(ident)
         if job and job["stage"] not in ("failed", "cancelled", "done"):
             return
-        self.jobs[ident] = {"item": item, "payload": payload, "stage": "queued", "done": 0,
-                            "total": payload["size"], "speed": 0.0, "error": "", "cancel": False,
+        meta = self.ia_meta.get(ident) or {}
+        target = choice.get("target")
+        if not choice["main"] and not target:
+            target = self.pick_target(item, choice["parts"])
+            if not target:
+                return
+        parts = ([choice["main"]] if choice["main"] else []) + list(choice["parts"])
+        title = item["title"]
+        if choice["main"] and choice["main"].get("ptitle") and \
+                len([c for c in meta.get("payloads") or [] if c["role"] == "game"]) > 1:
+            title = choice["main"]["ptitle"]        # one game of a series, or one language
+        if not parts:
+            return
+        where = None
+        if target:
+            g = self.lib.get(target)
+            where = g and self.addon_target(g)
+            if not where:
+                self.say("%s is still an installer. Start it once so it installs, then add to it."
+                         % (g["title"] if g else "The game"), 15, error=True)
+                return
+        self.jobs[ident] = {"item": item, "title": title, "parts": parts, "target": target, "where": where,
+                            "logo": meta.get("logo"), "stage": "queued", "done": 0,
+                            "total": sum(p["size"] for p in parts), "speed": 0.0, "error": "", "cancel": False,
                             "mark": (0, time.time()), "shown": 0.0}
         self.job_queue.put(ident)
         if self.job_thread is None:
             self.job_thread = threading.Thread(target=self.job_worker, daemon=True)
             self.job_thread.start()
-        self.say("%s: downloading %s into %s." % (item["title"], fmt_size(payload["size"]),
-                                                  short_path(self.games_dir())))
+        self.say("%s: downloading %s%s." % (item["title"], fmt_size(self.jobs[ident]["total"]),
+                                             " for %s" % self.lib.get(target)["title"] if target
+                                             else " into %s" % short_path(self.games_dir())))
         self.job_changed(ident)
 
     def cancel_install(self, ident):
@@ -3984,14 +5164,17 @@ class Shelf(Gtk.Window):
                     job["shown"] = now
                     GLib.idle_add(self.job_changed, ident)
             try:
-                res = install_archive_item(job["item"], job["payload"], self.games_dir(), self.gom,
-                                           progress, lambda job=job: job["cancel"])
+                where = job["where"] or (None, None)
+                res = install_archive_item(dict(job["item"], title=job["title"]), job["parts"], self.games_dir(),
+                                           self.gom, progress, lambda job=job: job["cancel"],
+                                           target=where[0], libs_at=where[1])
                 job["stage"] = "library"
                 GLib.idle_add(self.job_done, ident, res)
             except Cancelled:
                 job["stage"] = "cancelled"
                 GLib.idle_add(self.job_changed, ident)
             except Exception as e:      # noqa: BLE001  report every failure, keep the worker alive
+                job["damaged"] = e.pairs() if isinstance(e, Damaged) else []
                 job["stage"], job["error"] = "failed", str(e) or e.__class__.__name__
                 GLib.idle_add(self.job_failed, ident)
 
@@ -4003,22 +5186,57 @@ class Shelf(Gtk.Window):
             self.update_archive_pane()
         return False
 
+    def forget_damaged(self, ident, pairs):
+        """Leave the downloads PAIRS ([name, md5]) of item IDENT out from now on: archive.org
+        itself holds them broken."""
+        pairs = [p for p in pairs if p[1]]
+        if not pairs:
+            return
+        try:
+            mark_damaged(ident, pairs)
+        except OSError as e:
+            print("shelf: could not remember the damaged downloads of %s: %s" % (ident, e), file=sys.stderr)
+        meta = self.ia_meta.get(ident)
+        if meta and not meta.get("error"):
+            names = {n for n, _ in pairs}
+            kind = (self.catalog_by_id.get(ident) or {}).get("kind", "game")
+            meta["payloads"] = classify_payloads([c for c in meta["payloads"] if c["name"] not in names], kind)
+            meta["damaged"] = sorted(set(meta.get("damaged") or []) | names)
+
     def job_failed(self, ident):
         job = self.jobs[ident]
+        self.forget_damaged(ident, job.get("damaged") or [])
         self.say("%s was not installed: %s" % (job["item"]["title"], job["error"]), 30, error=True)
         return self.job_changed(ident)
 
     def job_done(self, ident, res):
-        path, kind, note = res
         job = self.jobs.pop(ident)
         item = job["item"]
-        meta = self.ia_meta.get(ident) or {}
-        root = os.path.join(self.games_dir(), os.path.relpath(path, self.games_dir()).split(os.sep)[0])
-        game = {"title": item["title"], "path": path, "profile": derive_profile(root),
-                "archive": ident, "tags": list(item["tags"]),
+        self.forget_damaged(ident, res.get("damaged") or [])
+        notes = " (%s)" % "; ".join(res["notes"]) if res["notes"] else ""
+        main = next((p for p in job["parts"] if p["role"] == "game" and p["name"] in res["added"]), None)
+        if job["target"] or main is None:
+            gid = job["target"]
+            g = self.lib.get(gid) if gid else None
+            if g:
+                self.lib.change(gid, lambda x: self.note_parts(x, ident, res))
+                self.refresh(gid)
+                self.say("Added %s to %s.%s" % (", ".join(payload_label(p) for p in job["parts"]
+                                                          if p["name"] in res["added"]) or "nothing",
+                                                 g["title"], notes), 15)
+            self.refresh_archive_card(ident)
+            if self.archive_selected() == ident:
+                self.update_archive_pane()
+            return False
+        if res["nogame"]:
+            return self.adopt_orphan(ident, item, res, notes)
+        root = os.path.join(self.games_dir(), os.path.relpath(res["path"], self.games_dir()).split(os.sep)[0])
+        game = {"title": job["title"], "path": res["path"], "profile": derive_profile(root),
+                "archive": ident, "archive_file": main["name"], "tags": list(item["tags"]),
                 "notes": "From archive.org: %s\n%s/details/%s" % (item["raw"], ARCHIVE_URL, ident)}
-        if meta.get("logo"):
-            game["archive_logo"] = ia_file_url(ident, meta["logo"])
+        self.note_parts(game, ident, res)
+        if job.get("logo"):
+            game["archive_logo"] = ia_file_url(ident, job["logo"])
         with self.lib.edit():
             g = self.lib.add(game)
         self.add_card(g)
@@ -4030,13 +5248,64 @@ class Shelf(Gtk.Window):
         self.refresh_archive_card(ident)
         if self.archive_selected() == ident:
             self.update_archive_pane()
-        if kind == "installer":
+        if res["kind"] == "installer":
             self.say("%s is in your library. Its download is an installer shelf cannot unpack, so "
-                     "starting it runs the installer in the sandbox first." % item["title"], 20)
+                     "starting it runs the installer in the sandbox first.%s" % (g["title"], notes), 20)
         else:
-            self.say("%s is installed in %s and waiting in your library.%s"
-                     % (item["title"], short_path(os.path.dirname(path) if os.path.isfile(path) else path),
-                        " (%s)" % note if note else ""), 15)
+            more = len(res["added"]) - 1
+            self.say("%s is installed in %s and waiting in your library%s.%s"
+                     % (g["title"], short_path(res["root"]),
+                        " with %d add-on%s" % (more, "" if more == 1 else "s") if more > 0 else "", notes), 15)
+        return False
+
+    @staticmethod
+    def note_parts(g, ident, res):
+        """Remember in library game G which downloads of item IDENT are in its folder, and put
+        its shelf-libs/ on the loader's path when libraries were kept."""
+        if g.get("archive") == ident:
+            done = [n for n in res["added"] if n != g.get("archive_file")]
+            g["archive_parts"] = sorted(set(g.get("archive_parts") or []) | set(done))
+        else:
+            g.setdefault("addons", [])
+            g["addons"] = sorted(set(g["addons"]) | {"%s/%s" % (ident, n) for n in res["added"]})
+        if res["libs"]:
+            g["env"] = with_libs_env(g.get("env"))
+
+    def adopt_orphan(self, ident, item, res, notes):
+        """The download unpacked to a folder with nothing to start in it: an add-on or a mod
+        uploaded as an item of its own. Offer to put it into a game of the library."""
+        folder = res["root"]
+        games = sorted((g for g in self.lib.games if self.addon_target(g)),
+                       key=lambda g: (-difflib.SequenceMatcher(None, norm(item["title"]), norm(g["title"])).ratio(),
+                                      sort_key(g["title"])))
+        games = games[:12]
+        keep, drop = "Keep it as a folder in %s" % short_path(self.games_dir()), "Delete it"
+        options = game_labels(games) + [keep, drop]
+        pick = pick_one(self, "%s has nothing to start" % item["title"],
+                        "It looks like an add-on, a mod or extras for another game, not a game of its own. "
+                        "Put its files into one of your games (files with the same name are replaced)?",
+                        options, ok_label="Do this")
+        self.refresh_archive_card(ident)
+        i = options.index(pick) if pick is not None else None
+        if i is not None and i < len(games):
+            g = games[i]
+            dest, _start = self.addon_target(g)
+            try:
+                r, s = merge_into(addon_root(folder, dest), dest)
+            except OSError as e:
+                self.say("Could not move the files into %s: %s. They are in %s."
+                         % (g["title"], e, short_path(folder)), 20, error=True)
+                return False
+            shutil.rmtree(folder, ignore_errors=True)
+            self.lib.change(g["id"], lambda x: self.note_parts(x, ident, dict(res, libs=[])))
+            self.say("Added %s to %s%s.%s" % (item["title"], g["title"],
+                                             " (%d file%s replaced)" % (r, "" if r == 1 else "s") if r else "",
+                                             notes), 15)
+        elif pick == drop:
+            spawn(lambda: shutil.rmtree(folder, ignore_errors=True), lambda *_: None)
+            self.say("Deleted %s." % short_path(folder))
+        else:
+            self.say("%s stays in %s; it is not in your library." % (item["title"], short_path(folder)), 15)
         return False
 
     def busy_downloads(self):

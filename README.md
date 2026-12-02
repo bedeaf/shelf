@@ -38,14 +38,34 @@ shelf --run "$(shelf --list | dmenu -i -p play)"   # play time is counted here t
 - **Import:** point it at a folder such as `~/Games` and every subfolder gom can start becomes a
   game. An installed game wins over the installer lying next to it. Loose installers are left
   out, because a game sees every file next to it: give each one its own folder.
-- **Archive:** the *Archive* view lists the games of the archive.org collection gom was
-  made for. Pictures come straight from archive.org into memory and are never written to disk.
-  *Install* downloads the game (checked against archive.org's md5, resumed after a dropped
-  connection) and unpacks it into `~/Games/<title>` without running anything from it: GOG
-  installers are unzipped, LinuxRuleZ! installers have their embedded `tar.zst` read out, and
-  `.tar`, `.zip` and `.7z` archives are unpacked with checks against paths and links that point
-  outside. An installer shelf can't read is kept as is and runs in the sandbox on the first
-  start. Removing such a game from the shelf can delete its folder too.
+- **Archive:** the *Archive* view lists Linux games on archive.org from several sources: the
+  PhoeNix Games Lab collection gom was made for, GOG and LinuxRuleZ! uploads, and items tagged
+  as Linux games. *From* shows one source at a time; *Archive sources…* in the menu turns them
+  on and off and adds your own (an archive.org link, an item or collection name, or search
+  words). An item found by several sources is listed once. Guides, uploads for other systems and
+  tiny items are left out. Pictures come straight from archive.org into memory and are never
+  written to disk. *Install* downloads the game (checked against archive.org's md5, resumed
+  after a dropped connection) and unpacks it into `~/Games/<title>` without running anything
+  from it: GOG installers are unzipped, LinuxRuleZ! installers have their embedded `tar.zst`
+  read out, and `.tar`, `.zip` and `.7z` archives are unpacked with checks against paths and
+  links that point outside, and against the archive's own checksums. An installer shelf can't
+  read is kept as is and runs in the sandbox on the first start. Removing such a game from the
+  shelf can delete its folder too.
+- **Not every download is a game:** an archive item often holds DLC, mods, translations,
+  libraries, soundtracks or artbooks next to the game, one installer per language, or several
+  games of a series. shelf tells them apart by name, and for zips and GOG installers by reading
+  their table of contents straight from archive.org (a few kilobytes, nothing is downloaded).
+  The panel lists the games to pick one from, and the add-ons and extras to tick; the DLC for
+  the picked game and your language come ticked. DLC and ticked mods are unpacked over the
+  game, extras go into its `Extras/` folder, and of a libraries download only the libraries your
+  system lacks are kept, in the game's `shelf-libs/` folder, which the game then finds through
+  `LD_LIBRARY_PATH`. Add-ons can also go into a game you installed earlier, and an item that
+  holds only add-ons (a mod uploaded on its own) has *Add to a game…* instead of *Install*. A
+  DLC is never installed as a game of its own.
+- **Damaged downloads:** some old uploads are broken on archive.org itself: their md5 matches,
+  but the archive inside cannot be unpacked. shelf says so, deletes the download, remembers it,
+  and leaves it out from then on, until a new upload replaces it. A damaged add-on doesn't stop
+  its game from being installed; nothing half-unpacked is left in a game's folder.
 - **Covers:** looked up once per game on the Steam store, then Wikipedia. Only the title is
   sent. *Choose a cover* shows every hit to pick from; you can also drop an image (or a picture
   dragged out of the browser) on a game. Downloads must be JPEG, PNG or WebP, are checked for
@@ -81,11 +101,11 @@ shelf.desktop          menu entry, installed by make install
 ```
 
 Everything shelf keeps lives in `~/.local/share/shelf/`: the library (`games.json`), settings,
-covers and the archive list.
+covers, the archive lists, and the archive downloads known to be broken.
 
 ## Disclaimer
 
 A hobby project I made for myself. Games still run with all of gom's protections and limits,
-read gom's README for those. The archive view lists what an archive.org collection offers;
+read gom's README for those. The archive view lists what archive.org uploads offer;
 what you download from it is your own business. The software is provided "as is", without any
 warranty (see [LICENSE](LICENSE)).

@@ -381,9 +381,8 @@ class Archive(unittest.TestCase):
                  {"name": "Images/logo_GTA.jpg", "size": "5", "source": "original"},
                  {"name": "x.tar.xz", "size": "9", "source": "derivative"}]
         c = shelf.payload_candidates(files)
-        self.assertEqual([f["name"] for f in c], ["Games/gta.tar.xz", "Games/hq.7z"])
-        self.assertEqual(shelf.pick_payload(c)["name"], "Games/gta.tar.xz")
-        self.assertIsNone(shelf.pick_payload([{"size": 100}, {"size": 90}]))
+        self.assertEqual([(f["name"], f["role"]) for f in c], [("Games/gta.tar.xz", "game"), ("Games/hq.7z", "mod")])
+        self.assertEqual(shelf.default_choice(c, "english"), (c[0], set()))
         self.assertEqual(shelf.logo_file(files), "Images/logo_GTA.jpg")
         self.assertEqual(shelf.strip_html("<p>Hi&amp;<b>there</b></p><script>x</script>"), "Hi& there")
 
@@ -536,15 +535,558 @@ class Archive(unittest.TestCase):
         orig = shelf.ia_file_url
         shelf.ia_file_url = lambda ident, name: "file://" + arc
         try:
-            path, kind, note = shelf.install_archive_item(
-                {"id": "x", "title": "Cool: Game"}, {"name": "e2e.tar.gz", "size": os.path.getsize(arc),
-                                                     "md5": ""},
+            res = shelf.install_archive_item(
+                {"id": "x", "title": "Cool: Game"}, [{"name": "e2e.tar.gz", "size": os.path.getsize(arc),
+                                                      "md5": "", "role": "game", "lang": ""}],
                 games, os.environ["GOM"], lambda *a: None, lambda: False)
         finally:
             shelf.ia_file_url = orig
-        self.assertEqual(path, os.path.join(games, "Cool - Game", "game"))
+        self.assertEqual(res["path"], os.path.join(games, "Cool - Game", "game"))
+        self.assertEqual((res["kind"], res["nogame"], res["notes"]), ("tar", False, []))
         self.assertEqual(sorted(os.listdir(games)), ["Cool - Game"])     # no .downloads left behind
         self.assertEqual(shelf.folder_name("Cool: Game", games), "Cool - Game (2)")
+
+
+def gog_installer(path, files, lua=None, gameinfo=None):
+    """A fake GOG installer: a shell script with a zip appended, like the real ones."""
+    with open(path, "wb") as f:
+        f.write(b"#!/bin/sh\n# Makeself with mojosetup\nexit 0\n" + b"x" * 100)
+    with zipfile.ZipFile(path, "a") as z:
+        for name, data in files.items():
+            z.writestr(name, data)
+        if lua is not None:
+            z.writestr("scripts/config.lua", lua)
+        if gameinfo is not None:
+            z.writestr("data/noarch/gameinfo", gameinfo)
+    return path
+
+
+DLC_LUA = 'local NOARCH_INSTALL_SIZE = 1\nlocal game_title = "Cool Game - Extra"\nlocal depends = "Cool Game"\n'
+
+
+def range_server(data, honour_range=True):
+    """A web server for DATA that answers Range requests (or ignores them)."""
+    import http.server
+    import threading
+
+    class H(http.server.BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+        seen = []
+
+        def log_message(self, *a):
+            pass
+
+        def do_GET(self):
+            rng = self.headers.get("Range")
+            H.seen.append(rng)
+            if rng and honour_range:
+                a, b = rng[6:].split("-")
+                a, b = int(a), min(int(b), len(data) - 1)
+                body = data[a:b + 1]
+                self.send_response(206)
+                self.send_header("Content-Range", "bytes %d-%d/%d" % (a, b, len(data)))
+            else:
+                body = data
+                self.send_response(200)
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            try:
+                self.wfile.write(body)
+            except OSError:         # the client read what it wanted and hung up
+                self.close_connection = True
+
+    srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), H)
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    return srv, H.seen
+
+
+class Sources(unittest.TestCase):
+    def test_titles_of_other_uploaders(self):
+        self.assertEqual(shelf.ia_title("Dusk (GOG Linux version)"), ("Dusk", "", ["GOG"]))
+        self.assertEqual(shelf.ia_title("Unreal II: The Awakening (GOG version) for Linux")[0],
+                         "Unreal II: The Awakening")
+        self.assertEqual(shelf.ia_title("hollow-knight-linux-gog-phoenix-games-lab")[0], "Hollow Knight")
+        self.assertEqual(shelf.ia_title("game-Hotline_Miami_[Linux,_GOG,_Built-In-Libs].7z"),
+                         ("Hotline Miami", "", ["GOG", "Built-In-Libs"]))
+        self.assertEqual(shelf.ia_title("Machinarium + Bonus (v) [ Linux, GOG, V 2.0.0.2]"),
+                         ("Machinarium + Bonus", "", ["GOG", "V 2.0.0.2"]))
+
+    def test_item_kinds(self):
+        for name, kind in (("Hearts of Iron IV + All DLC + Iron Mod Manager", "game"),
+                           ("Silent Thunder: A-10 Tank Killer II — Linux & Modern Windows", "game"),
+                           ("Firearms Release Candidate v2.9 - Half-Life Mods", "addon"),
+                           ("Warlords II files for LordsAWar!", "addon"),
+                           ("Machinarium Soundtrack", "extras"), ("The Hitchhiker's Guide", "game")):
+            self.assertEqual(shelf.item_kind(name), kind, name)
+
+    def test_what_the_user_types(self):
+        self.assertEqual(shelf.source_from_text("https://archive.org/details/linux-games?tab=about"),
+                         "collection:linux-games OR identifier:linux-games")
+        self.assertEqual(shelf.source_from_text(" my_coll "), "collection:my_coll OR identifier:my_coll")
+        self.assertEqual(shelf.source_from_text('subject:"linux game"'), 'subject:"linux game"')
+        self.assertIsNone(shelf.source_from_text("https://archive.org/details/"))
+        self.assertIsNone(shelf.source_from_text("  "))
+
+    def test_fetch_filters_and_merge(self):
+        docs = [{"identifier": "a", "title": "Game A [Linux, GOG]", "item_size": 9 << 20, "downloads": "7"},
+                {"identifier": "b", "title": "Game B (Windows port)", "item_size": 9 << 20},
+                {"identifier": "c", "title": "Tiny link", "item_size": 1000},
+                {"identifier": "d", "title": "[How To] install", "item_size": 9 << 20},
+                {"identifier": "../e", "title": "Bad", "item_size": 9 << 20},
+                {"identifier": "f", "title": "Celeste (Windows, Mac, Linux)", "item_size": 9 << 20,
+                 "downloads": None}]
+        orig = shelf.http_get
+        shelf.http_get = lambda url, limit, want_image=False: json.dumps({"response": {"docs": docs}}).encode()
+        try:
+            items = shelf.fetch_catalog("q")
+        finally:
+            shelf.http_get = orig
+        self.assertEqual([i["id"] for i in items], ["a", "f"])
+        self.assertEqual((items[0]["downloads"], items[1]["downloads"], items[0]["kind"]), (7, 0, "game"))
+        s1, s2 = {"id": "s1", "name": "1", "query": "q1"}, {"id": "s2", "name": "2", "query": "q2"}
+        entries = {"s1": {"query": "q1", "fetched": 100.0, "items": [{"id": "a", "title": "A"}]},
+                   "s2": {"query": "q2", "fetched": 100.0, "items": [{"id": "a", "title": "A"},
+                                                                     {"id": "b", "title": "B mods"}]}}
+        merged = shelf.merge_catalog(entries, [s1, s2])
+        self.assertEqual([(i["id"], i["src"], i["kind"]) for i in merged],
+                         [("a", ["s1", "s2"], "game"), ("b", ["s2"], "addon")])
+        self.assertEqual([i["id"] for i in shelf.merge_catalog(entries, [s2])], ["a", "b"])
+        changed = dict(s2, query="other")
+        self.assertEqual(shelf.stale_sources(entries, [s1, changed], now=200.0), [changed])
+        self.assertEqual(shelf.stale_sources(entries, [s1], now=100.0 + shelf.CATALOG_MAX_AGE + 1), [s1])
+        self.assertEqual(shelf.stale_sources(entries, [s1], force=True, now=101.0), [s1])
+
+    def test_catalog_file_of_shelf_1_0(self):
+        os.makedirs(os.path.dirname(shelf.CATALOG), exist_ok=True)
+        with open(shelf.CATALOG + ".old", "w") as f:
+            json.dump({"fetched": 5, "items": [{"id": "x", "title": "X"}]}, f)
+        orig = shelf.CATALOG
+        shelf.CATALOG = shelf.CATALOG + ".old"
+        try:
+            entries = shelf.load_catalog()
+        finally:
+            shelf.CATALOG = orig
+        self.assertEqual(entries, {"phoenix": {"query": shelf.SOURCES[0]["query"], "fetched": 5.0,
+                                               "items": [{"id": "x", "title": "X"}]}})
+        shelf.save_catalog(entries)
+        self.assertEqual(shelf.load_catalog(), entries)
+
+    def test_enabled_sources(self):
+        settings = {"sources": {"gog": False, "u1": True},
+                    "custom_sources": [{"id": "u1", "name": "Mine", "query": "collection:mine"}, {"id": "bad"}]}
+        ids = [s["id"] for s in shelf.enabled_sources(settings)]
+        self.assertEqual(ids, ["phoenix", "rulez", "tagged", "u1"])
+
+
+class Roles(unittest.TestCase):
+    def roles(self, names, sizes=None, kind="game"):
+        cands = [{"name": n, "size": (sizes or {}).get(n, 100 << 20), "md5": ""} for n in names]
+        return {c["name"]: (c["role"], c["lang"]) for c in shelf.classify_payloads(cands, kind)}, cands
+
+    def test_names(self):
+        r, _ = self.roles([
+            "Factorio_[Linux,_GOG]/DLC/factorio_space_age_2_0_73_88209.sh",
+            "Game/Libs/libgconf-2.zip", "libs_Loop_Hero.LM22.1.tar", "Game/Libs/libidn.so.11-LM22.1.tar",
+            "Game/Bonus/machinarium_soundtrack.zip", "sw_xwing_ce_guide.zip",
+            "dusk_intruder_edition_upgrade_1_8_1_linux_51317.sh", "Game/Mods/HQ_Interface_for_re3_[v1.2.1].7z",
+            "Astral_Ascent_+4_DLC_(v1405)_[Linux,_GOG,_v94482].tar",
+            "game-Baldurs_Gate_II_Enhanced_Edition_+_DLC_(v2.6.6.0p)_[Linux,_GOG,_Archive,_Fixed_Libs].tar.xz",
+            "Samorost_2_+Bonus_(v)_[Linux,_Ruffle].7z", "KSP/Russian/kerbal_space_program_russian_1_12.sh",
+            "KSP/English/kerbal_space_program_breaking_ground_dlc_1_12.sh",
+            "Games/tales_from_the_unending_void_season_2_v0_22_5_88704.sh",
+            "KSP/English/kerbal_space_program_making_history_dlc_1_12.sh", "game_making_of.zip",
+            "machinarium_behind_the_scenes.zip"])
+        self.assertEqual(r, {
+            "Factorio_[Linux,_GOG]/DLC/factorio_space_age_2_0_73_88209.sh": ("dlc", ""),
+            "Game/Libs/libgconf-2.zip": ("libs", ""), "libs_Loop_Hero.LM22.1.tar": ("libs", ""),
+            "Game/Libs/libidn.so.11-LM22.1.tar": ("libs", ""),
+            "Game/Bonus/machinarium_soundtrack.zip": ("extra", ""), "sw_xwing_ce_guide.zip": ("extra", ""),
+            "dusk_intruder_edition_upgrade_1_8_1_linux_51317.sh": ("dlc", ""),
+            "Game/Mods/HQ_Interface_for_re3_[v1.2.1].7z": ("mod", ""),
+            "Astral_Ascent_+4_DLC_(v1405)_[Linux,_GOG,_v94482].tar": ("game", ""),
+            "game-Baldurs_Gate_II_Enhanced_Edition_+_DLC_(v2.6.6.0p)_[Linux,_GOG,_Archive,_Fixed_Libs].tar.xz":
+                ("game", ""),
+            "Samorost_2_+Bonus_(v)_[Linux,_Ruffle].7z": ("game", ""),
+            "KSP/Russian/kerbal_space_program_russian_1_12.sh": ("game", "russian"),
+            "KSP/English/kerbal_space_program_breaking_ground_dlc_1_12.sh": ("dlc", "english"),
+            "Games/tales_from_the_unending_void_season_2_v0_22_5_88704.sh": ("game", ""),
+            "KSP/English/kerbal_space_program_making_history_dlc_1_12.sh": ("dlc", "english"),
+            "game_making_of.zip": ("extra", ""), "machinarium_behind_the_scenes.zip": ("extra", "")})
+
+    def test_readable_names(self):
+        for name, want in (("kerbal_space_program_breaking_ground_dlc_russian_1_12_5_03190_61624.sh",
+                            "Kerbal Space Program Breaking Ground DLC Russian"),
+                           ("gog_metal_slug_x_2.0.0.1.sh", "Metal Slug X"),
+                           ("baldur_s_gate_ii_enhanced_edition_2_7_3_0_91496.sh", "Baldur's Gate II Enhanced Edition"),
+                           ("Samorost_2_+Bonus_(v)_[Linux,_Ruffle].7z", "Samorost 2 +Bonus (v) [Linux, Ruffle]"),
+                           ("Rogue Legacy (build 9456270) [FNA].sh", "Rogue Legacy (build 9456270) [FNA]")):
+            self.assertEqual(shelf.pretty_file(name), want)
+        self.assertEqual(shelf.payload_label({"name": "K/English/ksp_1.sh", "lang": "english"}), "Ksp · English")
+
+    def test_an_add_on_item_holds_no_game(self):
+        r, cands = self.roles(["firearms29.tar.gz"], kind="addon")
+        self.assertEqual(r, {"firearms29.tar.gz": ("mod", "")})
+        self.assertEqual(shelf.default_choice(cands, "english"), (None, {"firearms29.tar.gz"}))
+        r, _ = self.roles(["machinarium_ost.zip", "cover.tar"], kind="extras")
+        self.assertEqual(set(r.values()), {("extra", "")})
+
+    def test_sizes_and_items_without_a_game(self):
+        r, _ = self.roles(["big.tar.xz", "tiny_tweak.7z"], {"big.tar.xz": 1 << 30, "tiny_tweak.7z": 10 << 20})
+        self.assertEqual(r["tiny_tweak.7z"], ("mod", ""))
+        r, _ = self.roles(["The_Hitchhikers_Guide.sh"])
+        self.assertEqual(r["The_Hitchhikers_Guide.sh"], ("game", ""))      # nothing else: it is the game
+        r, _ = self.roles(["Machinarium_soundtrack.zip"], kind="extras")
+        self.assertEqual(r["Machinarium_soundtrack.zip"], ("extra", ""))
+
+    def test_what_was_read_inside_wins(self):
+        base = {"name": "ion_fury_3_0_0_9.sh", "size": 95 << 20, "md5": ""}
+        dlc = {"name": "ion_fury_aftershock_3_0_0_9.sh", "size": 164 << 20, "md5": ""}
+        cands = shelf.classify_payloads([dlc, base])
+        self.assertEqual(shelf.default_choice(cands, "english")[0], dlc)    # by name alone: the bigger
+        dlc.update(role="dlc", ptitle="Ion Fury: Aftershock", sure=True, **{"for": "Ion Fury"})
+        base.update(role="game", ptitle="Ion Fury", sure=True)
+        shelf.classify_payloads(cands)
+        self.assertEqual(shelf.default_choice(cands, "english"), (base, {dlc["name"]}))
+        self.assertEqual(shelf.payload_label(dlc), "Ion Fury: Aftershock")
+
+    def test_language_and_dlc_follow_the_game(self):
+        names = ["K/English/ksp_1.sh", "K/Russian/ksp_russian_1.sh", "K/English/ksp_history_dlc_1.sh",
+                 "K/Russian/ksp_history_dlc_russian_1.sh", "K/Libs/libs_ksp.tar", "K/Bonus/ksp_art.zip"]
+        _, cands = self.roles(names)
+        main, ticked = shelf.default_choice(cands, "english")
+        self.assertEqual(main["name"], "K/English/ksp_1.sh")
+        self.assertEqual(ticked, {"K/English/ksp_history_dlc_1.sh", "K/Libs/libs_ksp.tar"})
+        main, ticked = shelf.default_choice(cands, "russian")
+        self.assertEqual(main["name"], "K/Russian/ksp_russian_1.sh")
+        self.assertEqual(ticked, {"K/Russian/ksp_history_dlc_russian_1.sh", "K/Libs/libs_ksp.tar"})
+        self.assertEqual(shelf.default_choice(cands, "turkish")[0]["name"], "K/English/ksp_1.sh")
+        _, cands = self.roles(["Mods/a.7z", "Bonus/b.zip"], kind="addon")
+        self.assertEqual(shelf.default_choice(cands, "english"), (None, {"Mods/a.7z"}))
+
+
+class Peek(unittest.TestCase):
+    def test_gog_game_dlc_and_plain_zips(self):
+        game = gog_installer(os.path.join(TMP, "peek-game.sh"), {"data/noarch/game/run.sh": "#!/bin/sh\n"},
+                             lua='local game_title = "Cool Game"\n', gameinfo="Cool Game\n1.0\n")
+        dlc = gog_installer(os.path.join(TMP, "peek-dlc.sh"), {"data/noarch/game/extra.dat": "x"}, lua=DLC_LUA)
+        art = os.path.join(TMP, "peek-art.zip")
+        with zipfile.ZipFile(art, "w") as z:
+            z.writestr("art/one.PNG", "x")
+            z.writestr("music/two.flac", "x")
+        libs = os.path.join(TMP, "peek-libs.zip")
+        with zipfile.ZipFile(libs, "w") as z:
+            z.writestr("libgconf-2.so.4", "x")
+        self.assertEqual(shelf.local_role(game), {"role": "game", "ptitle": "Cool Game"})
+        self.assertEqual(shelf.local_role(dlc), {"role": "dlc", "ptitle": "Cool Game - Extra", "for": "Cool Game"})
+        self.assertEqual(shelf.local_role(art), {"role": "extra"})
+        self.assertEqual(shelf.local_role(libs), {"role": "libs"})
+        self.assertEqual(shelf.local_role(os.path.join(TMP, "peek-game.tar")), {})
+
+    def test_reading_a_remote_table_of_contents(self):
+        path = gog_installer(os.path.join(TMP, "peek-remote.sh"),
+                             {"data/noarch/game/big.bin": os.urandom(600000)}, lua=DLC_LUA)
+        with open(path, "rb") as f:
+            data = f.read()
+        srv, seen = range_server(data)
+        f = shelf.RemoteFile("http://127.0.0.1:%d/x.sh" % srv.server_port, len(data))
+        try:
+            self.assertEqual(shelf.peek_zip(f)["for"], "Cool Game")
+        finally:
+            f.close()
+            srv.shutdown()
+            srv.server_close()
+        self.assertTrue(all(r and r.startswith("bytes=") for r in seen))
+        self.assertLessEqual(len(seen), 4)              # the 600 kB file itself is never fetched
+        srv, _ = range_server(data, honour_range=False)
+        f = shelf.RemoteFile("http://127.0.0.1:%d/x.sh" % srv.server_port, len(data))
+        try:
+            with self.assertRaises(ValueError):
+                shelf.peek_zip(f)
+        finally:
+            f.close()
+            srv.shutdown()
+            srv.server_close()
+        with self.assertRaises(ValueError):
+            shelf.peek_zip(shelf.RemoteFile("http://127.0.0.1:1/x.sh", len(data), budget=1000))
+
+
+class Integrity(unittest.TestCase):
+    """Archives whose own checksum is wrong must not unpack: tarfile's stream mode skips it."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.tar = os.path.join(TMP, "int-src.tar")
+        subprocess.run(["tar", "-C", ROOT, "-cf", cls.tar, "LICENSE", "README.md"], check=True)
+        with open(cls.tar, "rb") as f:
+            cls.raw = f.read()
+
+    def unpack(self, name, data):
+        path = os.path.join(TMP, name)
+        with open(path, "wb") as f:
+            f.write(data)
+        dest = os.path.join(TMP, name + ".out")
+        shutil.rmtree(dest, ignore_errors=True)
+        os.makedirs(dest)
+        res = shelf.unpack(path, dest, lambda: False)
+        with open(os.path.join(dest, "LICENSE"), "rb") as a, open(os.path.join(ROOT, "LICENSE"), "rb") as b:
+            self.assertEqual(a.read(), b.read())
+        return res
+
+    def test_good_archives_unpack(self):
+        import bz2
+        import gzip
+        import lzma
+        self.assertEqual(self.unpack("ok.tar", self.raw), ("tar", 0))
+        self.assertEqual(self.unpack("ok.tar.gz", gzip.compress(self.raw) + b"\0" * 512), ("tar", 0))
+        half = len(self.raw) // 2       # two gzip members, as pigz and cat a.gz b.gz make
+        self.assertEqual(self.unpack("two.tar.gz", gzip.compress(self.raw[:half]) + gzip.compress(self.raw[half:])),
+                         ("tar", 0))
+        self.assertEqual(self.unpack("ok.tar.bz2", bz2.compress(self.raw)), ("tar", 0))
+        self.assertEqual(self.unpack("ok.tar.xz", lzma.compress(self.raw)), ("tar", 0))
+
+    def test_wrong_checksums_and_cut_archives_fail(self):
+        import bz2
+        import gzip
+        import lzma
+        gz = bytearray(gzip.compress(self.raw))
+        gz[-8] ^= 1                     # the CRC-32 in the trailer: the data itself still inflates
+        cases = {"crc.tar.gz": bytes(gz), "cut.tar.gz": gzip.compress(self.raw)[:-20],
+                 "bad.tar.bz2": bz2.compress(self.raw)[:-6] + b"\0" * 6,
+                 "bad.tar.xz": lzma.compress(self.raw)[:-16] + b"\0" * 16}
+        for name, data in cases.items():
+            with self.subTest(name), self.assertRaisesRegex(shelf.Damaged, name + " is damaged") as cm:
+                self.unpack(name, data)
+            self.assertNotIn("Error -3", str(cm.exception))
+        self.assertEqual(shelf.damage_reason(ValueError("incorrect data check")), "its checksum is wrong")
+        self.assertEqual(shelf.damage_reason(EOFError()), "it ends too early, part of it is missing")
+
+    @unittest.skipUnless(shutil.which("zstd"), "zstd is not installed")
+    def test_zstd_checks_its_data(self):
+        good = subprocess.run(["zstd", "-qc", "--check"], input=self.raw, capture_output=True, check=True).stdout
+        self.assertEqual(self.unpack("ok.tar.zst", good), ("tar", 0))
+        bad = bytearray(good)
+        bad[-2] ^= 1                    # the content checksum at the end
+        with self.assertRaisesRegex(shelf.Damaged, "is damaged"):
+            self.unpack("bad.tar.zst", bytes(bad))
+
+
+class AddOns(unittest.TestCase):
+    def test_merge_replaces_files_and_never_follows_links(self):
+        dest, src, outside = mkdir("merge-dest"), mkdir("merge-src"), mkdir("merge-outside")
+        for p, t in (("a.txt", "old"), ("sub/b.txt", "old")):
+            os.makedirs(os.path.dirname(os.path.join(dest, p)), exist_ok=True)
+            open(os.path.join(dest, p), "w").write(t)
+        os.symlink(outside, os.path.join(dest, "link"))
+        for p in ("a.txt", "sub/b.txt", "sub/new.txt", "link/evil.txt", "fresh/c.txt"):
+            os.makedirs(os.path.dirname(os.path.join(src, p)), exist_ok=True)
+            open(os.path.join(src, p), "w").write("new")
+        self.assertEqual(shelf.merge_into(src, dest), (2, 1))
+        self.assertEqual(open(os.path.join(dest, "sub", "b.txt")).read(), "new")
+        self.assertTrue(os.path.isfile(os.path.join(dest, "fresh", "c.txt")))
+        self.assertEqual(os.listdir(outside), [])
+
+    def test_a_mod_lines_up_with_its_game(self):
+        game = mkdir("align-game")
+        for d in ("data", "bin"):
+            os.makedirs(os.path.join(game, d), exist_ok=True)
+        mod = mkdir("align-mod", "Mod v2", "data")
+        self.assertEqual(shelf.addon_root(os.path.join(TMP, "align-mod"), game),
+                         os.path.join(TMP, "align-mod", "Mod v2"))
+        loose = mkdir("align-loose", "textures")
+        self.assertEqual(shelf.addon_root(os.path.dirname(loose), game), os.path.dirname(loose))
+        self.assertTrue(os.path.isdir(mod))
+
+    def test_only_libraries_the_system_lacks_are_kept(self):
+        real = os.path.realpath(next(p for p in ("/usr/lib/libz.so.1", "/usr/lib64/libz.so.1",
+                                                 "/lib/x86_64-linux-gnu/libz.so.1") if os.path.exists(p)))
+        src = mkdir("libs-src", "deep")
+        shutil.copy(real, os.path.join(src, "libz.so.1.2.3"))
+        os.symlink("libz.so.1.2.3", os.path.join(src, "libz.so"))
+        dest = os.path.join(TMP, "libs-dest")
+        self.assertEqual(shelf.keep_libs(os.path.dirname(src), dest, {"libz.so.1": {64}}), [])
+        self.assertFalse(os.path.exists(dest))
+        self.assertEqual(shelf.keep_libs(os.path.dirname(src), dest, {}), ["libz.so.1"])
+        self.assertEqual(os.listdir(dest), ["libz.so.1"])
+        self.assertEqual(shelf.with_libs_env(["A=1"]), ["A=1", "LD_LIBRARY_PATH=/game/shelf-libs"])
+        self.assertEqual(shelf.with_libs_env(["LD_LIBRARY_PATH=/game/lib:/game/shelf-libs"]),
+                         ["LD_LIBRARY_PATH=/game/shelf-libs:/game/lib"])
+
+    def serve(self, files):
+        """ia_file_url answering with local files: {download name: path}."""
+        orig = shelf.ia_file_url
+        shelf.ia_file_url = lambda ident, name: "file://" + files[name]
+        self.addCleanup(setattr, shelf, "ia_file_url", orig)
+
+    @staticmethod
+    def part(name, path, role):
+        return {"name": name, "size": os.path.getsize(path), "md5": "", "role": role, "lang": ""}
+
+    @needs_gom
+    def test_game_with_dlc_mod_libraries_and_extras(self):
+        src = mkdir("full-src")
+        os.makedirs(os.path.join(src, "Game", "game"))
+        put_elf(os.path.join(src, "Game", "game", "Game.x86_64"))
+        open(os.path.join(src, "Game", "game", "data.pak"), "w").write("old")
+        game = os.path.join(TMP, "full-game.tar.gz")
+        subprocess.run(["tar", "-C", src, "-czf", game, "Game"], check=True)
+        dlc = gog_installer(os.path.join(TMP, "full-dlc.sh"), {"data/noarch/game/game/dlc.pak": "dlc"},
+                            lua=DLC_LUA)
+        mod_src = mkdir("full-mod", "My Mod", "game")
+        open(os.path.join(mod_src, "data.pak"), "w").write("modded")
+        mod = os.path.join(TMP, "full-mod.tar")
+        subprocess.run(["tar", "-C", os.path.join(TMP, "full-mod"), "-cf", mod, "My Mod"], check=True)
+        libs = os.path.join(TMP, "full-libs.zip")
+        real = os.path.realpath("/usr/lib/libz.so.1") if os.path.exists("/usr/lib/libz.so.1") else "/bin/true"
+        with zipfile.ZipFile(libs, "w") as z:
+            z.write(real, "libz.so.1.2.3")
+        extra = os.path.join(TMP, "full-art.zip")
+        with zipfile.ZipFile(extra, "w") as z:
+            z.writestr("Artbook/page1.png", "x")
+        names = {"Game.tar.gz": game, "DLC/full-dlc.sh": dlc, "Mods/full-mod.tar": mod,
+                 "Libs/full-libs.zip": libs, "Bonus/full-art.zip": extra}
+        self.serve(names)
+        parts = [self.part("Game.tar.gz", game, "game"), self.part("DLC/full-dlc.sh", dlc, "dlc"),
+                 self.part("Mods/full-mod.tar", mod, "mod"), self.part("Libs/full-libs.zip", libs, "libs"),
+                 self.part("Bonus/full-art.zip", extra, "extra")]
+        games = mkdir("full-games")
+        seen = []
+        res = shelf.install_archive_item({"id": "full", "title": "Full Game"}, parts, games, os.environ["GOM"],
+                                         lambda st, done, total: seen.append((done, total)), lambda: False,
+                                         have={})
+        root = os.path.join(games, "Full Game")
+        self.assertEqual(res["path"], os.path.join(root, "game"))
+        self.assertEqual(res["added"], [p["name"] for p in parts])
+        self.assertEqual(open(os.path.join(root, "game", "dlc.pak")).read(), "dlc")
+        self.assertEqual(open(os.path.join(root, "game", "data.pak")).read(), "modded")
+        self.assertTrue(os.path.isfile(os.path.join(root, "Extras", "full-art", "page1.png")))
+        if real != "/bin/true":
+            self.assertEqual(res["libs"], ["libz.so.1"])
+            self.assertTrue(os.path.isfile(os.path.join(root, "game", "shelf-libs", "libz.so.1")))
+        self.assertIn("mod replaced 1 file", "; ".join(res["notes"]).replace(shelf.payload_label(parts[2]), "mod"))
+        self.assertEqual(sorted(os.listdir(games)), ["Full Game"])
+        total = sum(p["size"] for p in parts)
+        self.assertTrue(all(t in (0, total) for _d, t in seen) and max(d for d, _t in seen) == total)
+
+    def test_a_dlc_is_not_installed_as_a_game(self):
+        dlc = gog_installer(os.path.join(TMP, "lone-dlc.sh"), {"data/noarch/game/extra.dat": "x"}, lua=DLC_LUA)
+        self.serve({"lone.sh": dlc})
+        games = mkdir("lone-games")
+        with self.assertRaisesRegex(ValueError, "add-on for Cool Game"):
+            shelf.install_archive_item({"id": "lone", "title": "Lone"}, [self.part("lone.sh", dlc, "game")],
+                                       games, os.environ["GOM"], lambda *a: None, lambda: False)
+        self.assertEqual([n for n in os.listdir(games) if not n.startswith(".downloads")], [])
+        target = mkdir("lone-target")
+        res = shelf.install_archive_item({"id": "lone", "title": "Lone"}, [self.part("lone.sh", dlc, "game")],
+                                         games, os.environ["GOM"], lambda *a: None, lambda: False, target=target)
+        self.assertEqual((res["added"], res["nogame"]), (["lone.sh"], False))
+        self.assertEqual(os.listdir(target), ["extra.dat"])
+
+    @staticmethod
+    def broken_tar(name, keep):
+        """A gzip tar of KEEP (repo files) with 64 bytes zeroed in the middle, as some old
+        uploads on archive.org are. Returns (path, md5)."""
+        import gzip
+        import hashlib
+        good = os.path.join(TMP, name + ".tar")
+        subprocess.run(["tar", "-C", ROOT, "-cf", good] + keep, check=True)
+        data = bytearray(gzip.compress(open(good, "rb").read()))
+        data[len(data) // 2:len(data) // 2 + 64] = b"\0" * 64
+        path = os.path.join(TMP, name + ".tar.gz")
+        open(path, "wb").write(bytes(data))
+        return path, hashlib.md5(bytes(data)).hexdigest()
+
+    def test_a_damaged_add_on_alone_is_reported_and_deleted(self):
+        bad, md5 = self.broken_tar("dmg", ["LICENSE", "README.md"])
+        self.serve({"mod.tar.gz": bad})
+        target = mkdir("dmg-target")
+        open(os.path.join(target, "keep.txt"), "w").write("x")
+        games = mkdir("dmg-games")
+        part = dict(self.part("mod.tar.gz", bad, "mod"), md5=md5)
+        with self.assertRaisesRegex(shelf.Damaged, "mod.tar.gz is damaged on archive.org itself") as cm:
+            shelf.install_archive_item({"id": "dmg", "title": "D"}, [part], games, os.environ.get("GOM", ""),
+                                       lambda *a: None, lambda: False, target=target)
+        self.assertEqual(cm.exception.pairs(), [["mod.tar.gz", md5]])
+        self.assertEqual(os.listdir(target), ["keep.txt"])            # nothing half-unpacked over the game
+        self.assertFalse(os.path.exists(os.path.join(games, ".downloads", "dmg", "mod.tar.gz")))
+        self.assertEqual([n for n in os.listdir(games) if n.startswith(".addon-")], [])
+        part["md5"] = ""                # no checksum to compare: maybe only the transfer went wrong
+        with self.assertRaisesRegex(shelf.Damaged, "arrived damaged.*Install again") as cm:
+            shelf.install_archive_item({"id": "dmg", "title": "D"}, [part], games, os.environ.get("GOM", ""),
+                                       lambda *a: None, lambda: False, target=target)
+        self.assertEqual(cm.exception.pairs(), [["mod.tar.gz", ""]])
+
+    @needs_gom
+    def test_a_damaged_add_on_does_not_stop_its_game(self):
+        src = mkdir("dmg2-src", "Game")
+        put_elf(os.path.join(src, "Game.x86_64"))
+        game = os.path.join(TMP, "dmg2-game.tar.gz")
+        subprocess.run(["tar", "-C", os.path.dirname(src), "-czf", game, "Game"], check=True)
+        bad, md5 = self.broken_tar("dmg2-mod", ["LICENSE"])
+        self.serve({"game.tar.gz": game, "mod.tar.gz": bad})
+        parts = [self.part("game.tar.gz", game, "game"), dict(self.part("mod.tar.gz", bad, "mod"), md5=md5)]
+        games = mkdir("dmg2-games")
+        res = shelf.install_archive_item({"id": "dmg2", "title": "Dmg Two"}, parts, games, os.environ["GOM"],
+                                         lambda *a: None, lambda: False)
+        self.assertEqual(res["added"], ["game.tar.gz"])
+        self.assertEqual(res["damaged"], [["mod.tar.gz", md5]])
+        self.assertTrue(any("left out" in n and "on archive.org itself" in n for n in res["notes"]))
+        self.assertTrue(os.path.isfile(os.path.join(games, "Dmg Two", "Game.x86_64")))
+
+    def test_damaged_downloads_are_remembered(self):
+        orig = shelf.DAMAGED
+        shelf.DAMAGED = os.path.join(mkdir("dmg-store"), "damaged.json")
+        self.addCleanup(setattr, shelf, "DAMAGED", orig)
+        self.assertEqual(shelf.load_damaged(), {})
+        shelf.mark_damaged("it", [["a.tar.gz", "aaa"], ["b.zip", ""]])      # no md5: not remembered
+        self.assertEqual(shelf.load_damaged(), {"it/a.tar.gz": "aaa"})
+        files = [{"name": "a.tar.gz", "md5": "aaa"}, {"name": "b.zip", "md5": "bbb"}]
+        self.assertEqual(shelf.drop_damaged("it", files, shelf.load_damaged()), (files[1:], ["a.tar.gz"]))
+        fixed = [{"name": "a.tar.gz", "md5": "new"}]                         # uploaded again since
+        self.assertEqual(shelf.drop_damaged("it", fixed, shelf.load_damaged()), (fixed, []))
+        self.assertEqual(shelf.drop_damaged("other", files, shelf.load_damaged()), (files, []))
+        open(shelf.DAMAGED, "w").write("[1, 2]")
+        self.assertEqual(shelf.load_damaged(), {})
+
+    def test_add_ons_without_a_target_are_refused(self):
+        with self.assertRaisesRegex(ValueError, "no game"):
+            shelf.install_archive_item({"id": "z", "title": "Z"}, [{"name": "m.7z", "size": 1, "md5": "",
+                                                                     "role": "mod"}],
+                                       mkdir("z-games"), os.environ["GOM"], lambda *a: None, lambda: False)
+
+    def test_history_of_one_game_of_a_series(self):
+        lib = shelf.Library(os.path.join(mkdir("series-lib"), "games.json"))
+        with lib.edit():
+            g = lib.add({"title": "Blackwell Legacy", "path": TMP, "archive": "bw", "archive_file": "legacy.sh",
+                         "playtime": 60})
+            h = lib.add({"title": "Blackwell Epiphany", "path": TMP, "archive": "bw", "archive_file": "epi.sh"})
+            lib.delete(g["id"])
+            lib.delete(h["id"])
+        self.assertEqual(sorted(lib.history), ["archive:bw/epi.sh", "archive:bw/legacy.sh"])
+        with lib.edit():
+            again = lib.add({"title": "Blackwell Legacy", "path": TMP, "archive": "bw", "archive_file": "legacy.sh"})
+        self.assertEqual(again["playtime"], 60)
+        lib.history["archive:old"] = {"playtime": 30, "removed": 1}       # left by shelf 1.0
+        with lib.edit():
+            legacy = lib.add({"title": "Old", "path": TMP, "archive": "old", "archive_file": "x.sh"})
+            other = lib.add({"title": "Old 2", "path": TMP, "archive": "old", "archive_file": "y.sh"})
+        self.assertEqual(legacy["playtime"], 30)
+        self.assertNotIn("playtime", other)     # not counted twice
+
+    def test_downloads_of_one_name_get_a_file_each(self):
+        target = mkdir("clash-target")
+        srcs = {}
+        for lang in ("english", "russian"):
+            d = mkdir("clash-" + lang, "text")
+            open(os.path.join(d, lang + ".txt"), "w").close()
+            arc = os.path.join(TMP, "clash-%s.tar.gz" % lang)
+            subprocess.run(["tar", "-C", os.path.dirname(d), "-czf", arc, "text"], check=True)
+            srcs[lang + "/mod.tar.gz"] = arc
+        self.serve(srcs)
+        parts = [self.part(n, path, "mod") for n, path in srcs.items()]
+        res = shelf.install_archive_item({"id": "clash", "title": "C"}, parts, mkdir("clash-games"), "",
+                                         lambda *a: None, lambda: False, target=target)
+        self.assertEqual(sorted(res["added"]), sorted(srcs))
+        self.assertEqual(sorted(os.listdir(os.path.join(target, "text"))), ["english.txt", "russian.txt"])
 
 
 class CommandLine(unittest.TestCase):
