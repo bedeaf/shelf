@@ -14,7 +14,8 @@ through gom, so every launch still goes into gom's sandbox, and counts how long 
 
 You need [gom](https://github.com/bedeaf/gom) in your `PATH` (or point `GOM=` at it),
 `python3` with PyGObject for GTK 3, and pycairo. Optional: `7z` and `zstd` to unpack some
-archive downloads, Pillow to show WebP pictures.
+archive downloads (they run in a bwrap sandbox with no network and no home, and bwrap comes
+with gom anyway), Pillow to show WebP pictures.
 
 ```sh
 git clone https://github.com/bedeaf/shelf
@@ -46,12 +47,14 @@ shelf --run "$(shelf --list | dmenu -i -p play)"   # play time is counted here t
   tiny items are left out. Pictures come straight from archive.org into memory and are never
   written to disk. *Install* downloads the game (checked against archive.org's md5, resumed
   after a dropped connection) and unpacks it into `~/Games/<title>` without running anything
-  from it: GOG installers are unzipped, LinuxRuleZ! installers have their embedded `tar.zst`
-  read out, installers bundled in an archive (a game's installer with its DLC installers) are
-  unpacked the same way, the DLC over the game, and `.tar`, `.zip` and `.7z` archives are unpacked with checks against paths and
-  links that point outside, and against the archive's own checksums. An installer shelf can't
-  read is kept as is and runs in the sandbox on the first start. Removing such a game from the
-  shelf can delete its folder too.
+  from it: GOG installers are unzipped (the big files they keep in pieces are joined, the job
+  their post-install script would do), LinuxRuleZ! installers have their embedded `tar.zst` read
+  out, installers bundled in an archive (a game's installer with its DLC installers) are
+  unpacked the same way, the DLC over the game, and `.tar`, `.zip` and `.7z` archives are
+  unpacked with checks against paths and links that point outside, and against the archive's own
+  checksums. Programs that come out without their executable bit (GOG keeps some so) get it. An
+  installer shelf can't read is kept as is and runs in the sandbox on the first start. Removing
+  such a game from the shelf can delete its folder too.
 - **Not every download is a game:** an archive item often holds DLC, mods, translations,
   libraries, soundtracks or artbooks next to the game, one installer per language, or several
   games of a series. shelf tells them apart by name, and for zips and GOG installers by reading

@@ -872,6 +872,31 @@ class Integrity(unittest.TestCase):
             self.unpack("bad.tar.zst", bytes(bad))
 
 
+class Cage(unittest.TestCase):
+    """7z and zstd read downloaded archives in a bwrap cage."""
+
+    @unittest.skipUnless(shutil.which("bwrap"), "bwrap is not installed")
+    def test_the_cage_has_no_network_and_no_home(self):
+        shelf.cage_check()
+        out = subprocess.run(shelf.caged(["sh", "-c", "ls /; echo ---; cat /proc/net/dev"]),
+                             capture_output=True, text=True, check=True).stdout
+        root, net = out.split("---")
+        self.assertNotIn("home", root.split())
+        self.assertNotIn("root", root.split())
+        links = [ln.split(":")[0].strip() for ln in net.splitlines() if ":" in ln]
+        self.assertEqual(links, ["lo"])
+
+    def test_a_cage_that_cannot_be_built_is_not_a_damaged_archive(self):
+        self.addCleanup(setattr, shelf, "_cage_error", None)
+        shelf._cage_error = "no user namespaces"
+        arc = os.path.join(TMP, "cage.tar.zst")
+        with open(arc, "wb") as f:
+            f.write(b"\x28\xb5\x2f\xfd" + b"\0" * 32)
+        with self.assertRaisesRegex(ValueError, "bwrap cannot build") as cm:
+            shelf.unpack(arc, mkdir("cage-out"), lambda: False)
+        self.assertNotIsInstance(cm.exception, shelf.Damaged)
+
+
 class AddOns(unittest.TestCase):
     def test_merge_replaces_files_and_never_follows_links(self):
         dest, src, outside = mkdir("merge-dest"), mkdir("merge-src"), mkdir("merge-outside")
@@ -968,6 +993,33 @@ class AddOns(unittest.TestCase):
         self.assertEqual(sorted(os.listdir(games)), ["Full Game"])
         total = sum(p["size"] for p in parts)
         self.assertTrue(all(t in (0, total) for _d, t in seen) and max(d for d, _t in seen) == total)
+
+    def test_programs_stored_without_their_x_bit_can_run(self):
+        with open("/bin/true", "rb") as f:
+            elf = f.read()
+        arc = os.path.join(TMP, "nox.zip")
+        with zipfile.ZipFile(arc, "w") as z:
+            for name, data in (("Game/game.bin", elf), ("Game/run.sh", "#!/bin/sh\n"), ("Game/data.pak", "x")):
+                info = zipfile.ZipInfo(name)
+                info.external_attr = 0o100644 << 16            # as GOG keeps some binaries
+                z.writestr(info, data)
+        dest = mkdir("nox-out")
+        shelf.unpack(arc, dest, lambda: False)
+        mode = {n: os.stat(os.path.join(dest, "Game", n)).st_mode & 0o777 for n in ("game.bin", "run.sh", "data.pak")}
+        self.assertEqual(mode, {"game.bin": 0o755, "run.sh": 0o755, "data.pak": 0o644})
+
+    def test_gog_split_files_are_joined(self):
+        inst = gog_installer(os.path.join(TMP, "split.sh"),
+                             {"data/noarch/game/big.pak.split00": "AAA", "data/noarch/game/big.pak.split01": "BBB",
+                              "data/noarch/game/keep.dat": "k",
+                              "data/noarch/support/split_files": "game/big.pak\n../../evil\n"},
+                             gameinfo="Split\n")
+        dest = mkdir("split-out")
+        kind, skipped = shelf.unpack(inst, dest, lambda: False)
+        self.assertEqual((kind, skipped), ("gog", 1))
+        self.assertEqual(sorted(os.listdir(dest)), ["big.pak", "keep.dat"])
+        with open(os.path.join(dest, "big.pak")) as f:
+            self.assertEqual(f.read(), "AAABBB")
 
     def wrapper(self, name, members):
         """A tar of MEMBERS ({path in the tar: file}), like items that bundle a game's installers."""

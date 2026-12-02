@@ -1729,12 +1729,137 @@ def extract_zip(path, dest, prefixes, cancelled):
     return skipped
 
 
-def extract_7z(path, dest, cancelled):
-    exe = shutil.which("7z") or shutil.which("7za")
+def join_split_files(path, dest, prefixes, cancelled):
+    """GOG installers store files too big for them in pieces (name.split00, name.split01, ...)
+    and list them in support/split_files; their post-install script joins them. shelf never
+    runs that script, so it joins them here. Returns the number of unsafe entries skipped."""
+    with zipfile.ZipFile(path) as z:
+        names = z.namelist()
+        if "data/noarch/support/split_files" not in names:
+            return 0
+        listed = z.read("data/noarch/support/split_files").decode("utf-8", "replace").splitlines()
+    prefix = next((p for p in prefixes if any(n.startswith(p) for n in names)), "data/noarch/")
+    real, skipped = os.path.realpath(dest), 0
+    for line in listed:
+        full = "data/noarch/" + line.strip()
+        parts = [x for x in full[len(prefix):].split("/") if x] if full.startswith(prefix) else []
+        if not parts or ".." in parts or not line.strip():
+            skipped += bool(line.strip())
+            continue
+        target = os.path.join(dest, *parts)
+        folder = os.path.dirname(target)
+        if not (os.path.realpath(folder) + os.sep).startswith(real + os.sep) and os.path.realpath(folder) != real:
+            skipped += 1
+            continue
+        pieces = sorted(n for n in os.listdir(folder) if n.startswith(parts[-1] + ".split")) \
+            if os.path.isdir(folder) else []
+        pieces = [os.path.join(folder, n) for n in pieces
+                  if os.path.isfile(os.path.join(folder, n)) and not os.path.islink(os.path.join(folder, n))]
+        if not pieces:
+            continue
+        with open(target + ".joining", "wb") as out:
+            for piece in pieces:
+                if cancelled():
+                    raise Cancelled
+                with open(piece, "rb") as f:
+                    shutil.copyfileobj(f, out, 1 << 20)
+        os.chmod(target + ".joining", os.stat(pieces[0]).st_mode & 0o777)
+        os.replace(target + ".joining", target)
+        for piece in pieces:
+            os.unlink(piece)
+    return skipped
+
+
+def is_program(path):
+    """An ELF file or a #! script."""
+    try:
+        with open(path, "rb") as f:
+            head = f.read(4)
+    except OSError:
+        return False
+    return head == b"\x7fELF" or head[:2] == b"#!"
+
+
+def mark_programs(folder):
+    """Let the programs in FOLDER run: ELF files and #! scripts that came out of their archive
+    without the x bit (GOG keeps some binaries 0644, zips made on Windows keep no modes at
+    all). Nothing is run here; gom runs them later, in its sandbox. Returns how many."""
+    n = 0
+    for dirpath, _dirs, files in os.walk(folder):
+        for name in files:
+            path = os.path.join(dirpath, name)
+            try:
+                st = os.lstat(path)
+            except OSError:
+                continue
+            if stat.S_ISREG(st.st_mode) and not st.st_mode & 0o111 and is_program(path):
+                os.chmod(path, (st.st_mode & 0o777) | 0o755)
+                n += 1
+    return n
+
+
+# 7z and zstd read downloaded archives, which nobody vouches for: a bug in them that a crafted
+# archive hits must find nothing to take. So they run in a bwrap cage: no network (only lo),
+# no home, nothing of the system but /usr and the loader's cache, the archive read-only, and
+# the one folder they unpack into writable.
+CAGE_IN, CAGE_OUT = "/in/archive", "/out"
+_cage_error = None
+
+
+def caged(cmd, ro=(), rw=()):
+    """CMD (its program looked up in PATH) as run by bwrap in the cage. RO and RW are
+    (host path, path in the cage) pairs to show read-only and writable."""
+    bw = shutil.which("bwrap")
+    if not bw:
+        raise ValueError("bwrap is not installed; shelf runs 7z and zstd only inside its sandbox")
+    exe = shutil.which(cmd[0])
     if not exe:
-        raise ValueError("7z is not installed (Void: p7zip)")
-    listing = subprocess.run([exe, "l", "-slt", "-ba", path], capture_output=True, text=True,
-                             errors="replace", check=False)
+        raise ValueError("%s is not installed" % cmd[0])
+    roots = ["/usr"] + [d for d in ("/bin", "/sbin", "/lib", "/lib32", "/lib64")
+                        if os.path.isdir(d) and not os.path.islink(d)]
+    real = os.path.realpath(exe)
+    if not any(real.startswith(r + "/") for r in roots):
+        raise ValueError("%s is in %s; the sandbox only sees /usr, so install it from your "
+                         "distribution's packages" % (cmd[0], os.path.dirname(real)))
+    argv = [bw, "--unshare-all", "--die-with-parent", "--new-session", "--ro-bind", "/usr", "/usr"]
+    for d in ("/bin", "/sbin", "/lib", "/lib32", "/lib64"):
+        if os.path.islink(d):
+            argv += ["--symlink", os.readlink(d), d]
+        elif os.path.isdir(d):
+            argv += ["--ro-bind", d, d]
+    argv += ["--ro-bind-try", "/etc/ld.so.cache", "/etc/ld.so.cache", "--proc", "/proc", "--dev", "/dev",
+             "--tmpfs", "/tmp", "--clearenv", "--setenv", "PATH", "/usr/bin:/bin",
+             "--setenv", "HOME", "/tmp", "--setenv", "LC_ALL", "C.UTF-8"]
+    for host, inside in ro:
+        argv += ["--ro-bind", host, inside]
+    for host, inside in rw:
+        argv += ["--bind", host, inside]
+    return argv + ["--", real] + list(cmd[1:])
+
+
+def cage_check():
+    """Raise ValueError when bwrap cannot build the cage on this system, so that such a
+    failure is never taken for a damaged archive. Tried once."""
+    global _cage_error
+    if _cage_error is None:
+        try:
+            r = subprocess.run(caged(["true"]), capture_output=True, text=True, timeout=30, check=False)
+            _cage_error = "" if r.returncode == 0 else (r.stderr.strip() or "exit status %d" % r.returncode)
+        except (OSError, subprocess.TimeoutExpired, ValueError) as e:
+            _cage_error = str(e)
+    if _cage_error:
+        raise ValueError("bwrap cannot build the sandbox shelf unpacks 7z and zstd archives in: %s"
+                         % _cage_error[-200:])
+
+
+def extract_7z(path, dest, cancelled):
+    exe = "7z" if shutil.which("7z") else "7za" if shutil.which("7za") else None
+    if not exe:
+        raise ValueError("7z is not installed (Void: 7zip)")
+    cage_check()
+    inside = CAGE_IN + ".7z"
+    listing = subprocess.run(caged([exe, "l", "-slt", "-ba", inside], ro=[(path, inside)]),
+                             capture_output=True, text=True, errors="replace", check=False)
     if listing.returncode != 0:
         raise ValueError("7z cannot read the archive: %s" % listing.stderr.strip()[-200:])
     for ln in listing.stdout.splitlines():
@@ -1742,7 +1867,8 @@ def extract_7z(path, dest, cancelled):
             p = ln[7:]
             if p.startswith("/") or ".." in p.replace("\\", "/").split("/"):
                 raise ValueError("the archive contains an unsafe path: %s" % p)
-    proc = subprocess.Popen([exe, "x", "-y", "-o" + dest, path], stdout=subprocess.DEVNULL,
+    proc = subprocess.Popen(caged([exe, "x", "-y", "-bd", "-o" + CAGE_OUT, inside], ro=[(path, inside)],
+                                  rw=[(dest, CAGE_OUT)]), stdout=subprocess.DEVNULL,
                             stderr=subprocess.PIPE, text=True, errors="replace")
     while proc.poll() is None:
         if cancelled():
@@ -1799,7 +1925,10 @@ def unpack(path, dest, cancelled):
     kind 'installer' means it could not be unpacked and was kept as a script for gom.
     Raises Damaged when the archive itself is broken."""
     try:
-        return _unpack(path, dest, cancelled)
+        kind, skipped = _unpack(path, dest, cancelled)
+        if kind != "installer":
+            mark_programs(dest)
+        return kind, skipped
     except (tarfile.TarError, zipfile.BadZipFile, EOFError, zlib.error, lzma.LZMAError, Damaged) as e:
         why = damage_reason(e)
         raise Damaged("%s is damaged (%s)" % (os.path.basename(path), why), why) from e
@@ -1835,9 +1964,8 @@ def _unpack(path, dest, cancelled):
                 magic = f.read(4)
                 f.seek(os.path.getsize(path) - arcsz)
                 if magic == b"\x28\xb5\x2f\xfd":     # zstd: Python's tarfile can't do it everywhere
-                    if not shutil.which("zstd"):
-                        raise ValueError("zstd is not installed")
-                    z = subprocess.Popen(["zstd", "-dcq"], stdin=f, stdout=subprocess.PIPE)
+                    cage_check()
+                    z = subprocess.Popen(caged(["zstd", "-dcq"]), stdin=f, stdout=subprocess.PIPE)
                     try:
                         return "yad", zstd_done(z, extract_tar(z.stdout, dest, cancelled))
                     finally:
@@ -1846,7 +1974,9 @@ def _unpack(path, dest, cancelled):
                         z.stdout.close()
                 return "yad", extract_tar(f, dest, cancelled)
         if zipfile.is_zipfile(path):
-            return "gog", extract_zip(path, dest, ("data/noarch/game/", "data/noarch/"), cancelled)
+            prefixes = ("data/noarch/game/", "data/noarch/")
+            skipped = extract_zip(path, dest, prefixes, cancelled)
+            return "gog", skipped + join_split_files(path, dest, prefixes, cancelled)
         shutil.copy2(path, os.path.join(dest, os.path.basename(path)))
         os.chmod(os.path.join(dest, os.path.basename(path)), 0o755)
         return "installer", 0
@@ -1856,7 +1986,8 @@ def _unpack(path, dest, cancelled):
         return "7z", extract_7z(path, dest, cancelled)
     if low.endswith(".tar.zst"):
         with open(path, "rb") as f:
-            z = subprocess.Popen(["zstd", "-dcq"], stdin=f, stdout=subprocess.PIPE)
+            cage_check()
+            z = subprocess.Popen(caged(["zstd", "-dcq"]), stdin=f, stdout=subprocess.PIPE)
             try:
                 return "tar", zstd_done(z, extract_tar(z.stdout, dest, cancelled))
             finally:
