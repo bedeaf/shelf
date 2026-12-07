@@ -1202,6 +1202,197 @@ class AddOns(unittest.TestCase):
         self.assertEqual(sorted(os.listdir(os.path.join(target, "text"))), ["english.txt", "russian.txt"])
 
 
+DC_MIN = ('<strong>Minimum:</strong><br><ul class="bb_ul"><li><strong>Memory:</strong> 2 GB RAM<br></li>'
+          '<li><strong>Graphics:</strong> Nvidia 450 GTS / Radeon HD 5750 or better<br></li>'
+          '<li><strong>Storage:</strong> 500 MB available space<br></li>'
+          '<li><strong>Additional Notes:</strong> OpenGL 3.2+</li></ul>')
+DC_REC = ('<strong>Recommended:</strong><br><ul class="bb_ul"><li><strong>Memory:</strong> 4 GB RAM<br></li>'
+          '<li><strong>Graphics:</strong> Nvidia GTX 460 / Radeon HD 7800 or better<br></li></ul>')
+IRIS = {"gpu": "Mesa Intel(R) Iris(R) Xe Graphics (TGL GT2)", "gpu_score": 2700, "gl": (4, 6),
+        "vulkan": True, "ram": 31.1, "cores": 4, "ghz": 2.6}
+
+
+def review_card(text, up=True, hours="12.5"):
+    return ('<div class="apphub_Card modalContentLink interactable"><div class="apphub_CardContentMain">'
+            '<div class="vote_header"><div class="title">%s</div><div class="hours">%s hrs on record</div></div>'
+            '<div class="apphub_CardTextContent">\n<div class="date_posted">Posted: 4 June, 2017</div>\n'
+            '%s\n</div>\n</div></div>' % ("Recommended" if up else "Not Recommended", hours, text))
+
+
+def forum_result(title, body, n=1):
+    tip = ('<div class="topic_hover_text">%s</div><div class="topic_hover_row">Posted by: x</div>'
+           % body).replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;").replace('"', "&quot;")
+    return ('<div class="post_searchresult"><div role="button" class="forum_topic  unread" '
+            'data-tooltip-forum="%s">\n<a class="forum_topic_overlay" '
+            'href="https://steamcommunity.com/app/1/discussions/0/%d/"></a>'
+            '<div class="forum_topic_name op_hidden">%s</div></div>'
+            '<div class="searchresult_timestamp" data-timestamp="1496434537"></div></div>' % (tip, n, title))
+
+
+class RunHere(unittest.TestCase):
+    """Steam requirements, players' words and the guess of how well a game runs here."""
+
+    def test_titles_for_steam(self):
+        for raw, want in (("This War of Mine + 4 DLC", "This War of Mine"), ("Dwarf Fortress v0.40.20", "Dwarf Fortress"),
+                          ("minetest 0.4.9", "minetest"), ("Legend of Grimrock + Bonus", "Legend of Grimrock"),
+                          ("Trine 2", "Trine 2")):
+            self.assertEqual(shelf.steam_title(raw), want)
+
+    def test_steam_match_is_confident_and_drops_editions(self):
+        hits = {"Abyss: The Wraiths of Eden Collector's Edition": [],
+                "Abyss: The Wraiths of Eden": [("Abyss: The Wraiths of Eden", 123), ("Abyss Odyssey", 9)],
+                "Postal 2": [("POSTAL", 1)]}
+        found = shelf.steam_find("Abyss: The Wraiths of Eden Collector's Edition", hits.get)
+        self.assertEqual(found, (123, "Abyss: The Wraiths of Eden"))
+        self.assertIsNone(shelf.steam_find("Postal 2", hits.get))          # a sequel is another game
+
+    def test_requirements_are_read(self):
+        fields = shelf.req_fields(DC_MIN)
+        self.assertEqual(fields[0], ("Memory", "2 GB RAM"))
+        need = shelf.req_needs(fields)
+        self.assertEqual((need["ram"], need["gl"]), (2.0, (3, 2)))
+        self.assertAlmostEqual(need["disk"], 500 / 1024)
+        self.assertIn("450 GTS", need["gpu"])
+        cpu = shelf.req_needs([("Processor", "2.4 GHz Dual Core"), ("Graphics", "Vulkan 1.1 capable")])
+        self.assertEqual((cpu["cores"], cpu["ghz"], cpu["vulkan"]), (2, 2.4, True))
+        self.assertEqual(shelf.req_fields("<strong>Minimum:</strong><br>"), [])
+        self.assertEqual(shelf.req_fields("Minimum: 3D card with 16MB VRAM"), [("", "3D card with 16MB VRAM")])
+
+    def test_graphics_chips_are_rated(self):
+        score = shelf.gpu_name_score
+        self.assertEqual(score("Mesa Intel(R) Iris(R) Xe Graphics (TGL GT2)"), 2700)
+        self.assertEqual(score("Intel UHD Graphics 620 (KBL GT2)"), 1000)     # GT2 is not a GeForce GT
+        self.assertEqual(score("Intel HD 4600"), 750)                         # not the Radeon HD 4600
+        self.assertEqual(score("Nvidia 450 GTS"), shelf.NV_SCORES[450])
+        self.assertEqual(score("GeForce 8800 GT 512MB"), 700)
+        self.assertGreater(score("GTX 750 Ti"), score("GTX 750"))
+        self.assertGreater(score("NVIDIA GeForce GTX 1060 6GB/PCIe/SSE2"), score("AMD Radeon RX 560"))
+        self.assertEqual(score("Radeon R9 270X"), 4800)
+        self.assertIsNone(score("a good one"))
+        self.assertEqual(shelf.gpu_need("Nvidia 450 GTS / Radeon HD 5750 or better"), (1300, "Nvidia 450 GTS", True))
+        self.assertEqual(shelf.gpu_need("Must support OpenGL 2.1 or higher. Intel HD 3000 or better.")[1:],
+                         ("Intel HD 3000", True))
+        self.assertFalse(shelf.gpu_need("256 mb video memory, OpenGL 2")[2])
+
+    def test_performance_words(self):
+        good, bad = shelf.perf_matches("The game didn't stutter at all and there is no lag.")
+        self.assertEqual((good, bad), ([], []))
+        good, bad = shelf.perf_matches("Frequent stutters. Constant lag spikes.")     # -nt is not "n't"
+        self.assertEqual(len(bad), 2)
+        good, bad = shelf.perf_matches("Runs great on my laptop, I get 60 fps.")
+        self.assertEqual((len(good), bad), (2, []))
+        good, bad = shelf.perf_matches("Constant fps drops, about 20 fps in the city.")
+        self.assertEqual((good, len(bad)), ([], 2))
+        sig = shelf.review_signal([
+            {"text": "Story is great.", "up": True},
+            {"text": "Poorly optimized. Stutters everywhere.", "up": False, "hours": 3.0},
+            {"text": "It runs smoothly even on my old laptop with intel hd 4000.", "up": True, "hours": 40.0},
+            {"text": "Runs fine but has fps drops sometimes.", "up": True}])
+        self.assertEqual({k: sig[k] for k in ("seen", "pos", "neg", "mixed", "lowend_pos")},
+                         {"seen": 4, "pos": 1, "neg": 1, "mixed": 1, "lowend_pos": 1})
+        self.assertIn("old laptop", sig["quotes"][0]["text"])                # weak hardware first
+        self.assertEqual(sig["quotes"][0]["hours"], 40.0)
+
+    def test_steam_pages_are_read(self):
+        cards = shelf.steam_cards(review_card("Runs great.<br>Love it &amp; more.", True, "1,203.4")
+                                  + review_card("Laggy.", False))
+        self.assertEqual(cards[0], {"up": True, "hours": 1203.4, "text": "Runs great.\nLove it & more."})
+        self.assertFalse(cards[1]["up"])
+        threads = shelf.steam_forum(forum_result("Runs on integrated graphics?",
+                                                 "I get 60 fps on my laptop, totally playable."))
+        self.assertEqual(len(threads), 1)
+        self.assertEqual((threads[0]["title"], threads[0]["year"]), ("Runs on integrated graphics?", 2017))
+        self.assertIn("60 fps on my laptop", threads[0]["text"])
+
+    def test_report_from_fake_steam(self):
+        asked = []
+        first = "".join(review_card("Review %d. Runs great." % i) for i in range(10))
+        first += '<input type="hidden" name="userreviewscursor" value="AoIIP21">'
+        details = {"588650": {"success": True, "data": {
+            "name": "Dead Cells", "release_date": {"date": "Aug 6, 2018"}, "platforms": {"linux": True},
+            "linux_requirements": {"minimum": DC_MIN, "recommended": DC_REC}, "pc_requirements": {"minimum": "x"}}}}
+
+        def get(url, limit):
+            asked.append(url)
+            if "/api/appdetails" in url:
+                return json.dumps(details).encode()
+            if "appreviewhistogram" in url:
+                return json.dumps({"results": {"rollups": [{"recommendations_up": 90,
+                                                            "recommendations_down": 10}]}}).encode()
+            if "homecontent" in url:
+                return (first if "userreviewscursor" not in url else review_card("Laggy mess.", False)).encode()
+            if "q=laptop" in url:
+                raise OSError("HTTP Error 429: Too Many Requests")
+            return forum_result("Intel HD?", "It runs fine on my intel hd 4000 laptop.").encode()
+
+        rep = shelf.steam_report("Dead Cells + 5 DLC", get, lambda term: [("Dead Cells", 588650)])
+        self.assertEqual((rep["appid"], rep["year"], rep["reqs"]["which"]), (588650, 2018, "linux"))
+        self.assertEqual(rep["votes"], {"up": 90, "down": 10})
+        self.assertEqual((rep["players"]["seen"], rep["players"]["pos"], rep["players"]["neg"]), (11, 10, 1))
+        self.assertTrue(any("userreviewscursor=AoIIP21" in u for u in asked))   # page 2 is really page 2
+        self.assertEqual((rep["forum"]["seen"], rep["forum"]["lowend_pos"]), (1, 1))
+        self.assertTrue(rep["partial"])                                        # the laptop search failed
+        self.assertEqual(shelf.steam_report("Nothing", get, lambda term: []), {"none": "not found on Steam"})
+
+    def report(self, low, high="", year=2018, **extra):
+        rep = {"appid": 1, "name": "G", "year": year,
+               "reqs": {"which": "linux" if low or high else None,
+                        "minimum": shelf.req_fields(low), "recommended": shelf.req_fields(high)}}
+        rep.update(extra)
+        return rep
+
+    def test_the_guess(self):
+        fit = shelf.fit_report(self.report(DC_MIN, DC_REC), IRIS, 100)
+        self.assertEqual((fit["level"], fit["headline"]), (4, "Runs well here"))
+        self.assertTrue(all(m == "✓" for m, _ in fit["lines"]))
+        fit = shelf.fit_report(self.report(DC_MIN, DC_REC), IRIS, 0.2)
+        self.assertEqual(fit["level"], 0)
+        self.assertIn("disk", fit["headline"])
+        fit = shelf.fit_report(self.report(DC_MIN, DC_REC), dict(IRIS, gl=(3, 0)), 100)
+        self.assertEqual(fit["level"], 0)
+        heavy = "<ul><li><strong>Graphics:</strong> GeForce GTX 1060 / Radeon RX 580</li></ul>"
+        self.assertEqual(shelf.fit_report(self.report(heavy), IRIS, 100)["level"], 1)
+        weak_ok = {"seen": 10, "pos": 3, "neg": 0, "mixed": 0, "lowend_pos": 3, "lowend_neg": 0, "quotes": []}
+        fit = shelf.fit_report(self.report(heavy, forum=weak_ok), IRIS, 100)
+        self.assertEqual(fit["level"], 2)
+        self.assertTrue(any("Raised a step" in t for _m, t in fit["lines"]))
+        self.assertEqual(shelf.fit_report(self.report("", year=2005), IRIS, 100)["level"], 3)
+        fit = shelf.fit_report(self.report("", year=2020), IRIS, 100)
+        self.assertIsNone(fit["level"])
+        self.assertIn("no requirements", fit["headline"])
+        unknown = shelf.fit_report(self.report(DC_MIN), dict(IRIS, gpu="Some Chip", gpu_score=None), 100)
+        self.assertIsNone(unknown["level"])
+        soft = shelf.fit_report(self.report(DC_MIN), dict(IRIS, gpu="llvmpipe (LLVM 19.1.7, 256 bits)",
+                                                         gpu_score=None), 100)
+        self.assertEqual(soft["level"], 1)
+        self.assertIn("draws in software", " ".join(t for _m, t in soft["lines"]))
+
+    def test_reports_are_kept_for_a_while(self):
+        now = 1_000_000_000
+        shelf.save_report("a", {"appid": 1}, now)
+        shelf.save_report("b", {"none": "not found on Steam"}, now)
+        shelf.save_report("c", {"appid": 3, "partial": True}, now)
+        day = 86400
+        self.assertEqual(shelf.cached_report("a", now + 13 * day), {"appid": 1})
+        self.assertIsNone(shelf.cached_report("a", now + 15 * day))
+        self.assertIsNotNone(shelf.cached_report("b", now + day))
+        self.assertIsNone(shelf.cached_report("b", now + 3 * day))
+        self.assertIsNotNone(shelf.cached_report("c", now + 3600))
+        self.assertIsNone(shelf.cached_report("c", now + 7 * 3600))
+        self.assertIsNone(shelf.cached_report("nope", now))
+
+    def test_this_computer(self):
+        def run(cmd, **_kw):
+            out = {"glxinfo": "OpenGL renderer string: Mesa Intel(R) UHD Graphics 620 (KBL GT2)\n"
+                              "OpenGL core profile version string: 4.6 (Core Profile) Mesa 24\n"
+                              "OpenGL version string: 4.5 (Compatibility Profile) Mesa 24\n"}.get(cmd[0], "")
+            return subprocess.CompletedProcess(cmd, 0, out, "")
+        spec = shelf.host_specs(run)
+        self.assertEqual((spec["gpu_score"], spec["gl"]), (1000, (4, 6)))
+        self.assertGreater(spec["ram"], 0)
+        self.assertGreater(spec["cores"], 0)
+
+
 class CommandLine(unittest.TestCase):
     def run_shelf(self, *args, gom_body):
         fake = os.path.join(TMP, "fakegom-%d" % time.time_ns())

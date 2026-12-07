@@ -70,6 +70,17 @@ shelf --run "$(shelf --list | dmenu -i -p play)"   # play time is counted here t
   but the archive inside cannot be unpacked. shelf says so, deletes the download, remembers it,
   and leaves it out from then on, until a new upload replaces it. A damaged add-on doesn't stop
   its game from being installed; nothing half-unpacked is left in a game's folder.
+- **Will it run here?** For an archive game, shelf finds it on the Steam store (only the title is
+  sent) and shows its minimum and recommended requirements, Linux ones when Steam has them.
+  Under the *Install* button it guesses how well the game runs on this computer, from four
+  levels (*Runs well*, *Should run fine*, *Playable on lower settings*, *May be too slow*) or
+  *Will not run* when memory, free disk space or the OpenGL version falls short. Each reason
+  is listed. The graphics chip from `glxinfo` is rated against the chips the game asks for with a
+  built-in table of rough speeds. Up to 30 of the most helpful Steam reviews and Steam forum
+  threads about laptops and integrated graphics are read for what players say about
+  performance. When players with weak hardware say it runs, the guess goes a step up; when
+  many report problems, a step down. *What players say* quotes a few of them. Reports are kept
+  as text for 14 days in `archive/reports.json`. Offline, only kept reports are shown.
 - **Covers:** looked up once per game on the Steam store, then Wikipedia. Only the title is
   sent. *Choose a cover* shows every hit to pick from; you can also drop an image (or a picture
   dragged out of the browser) on a game. Downloads must be JPEG, PNG or WebP, are checked for
@@ -105,7 +116,8 @@ shelf.desktop          menu entry, installed by make install
 ```
 
 Everything shelf keeps lives in `~/.local/share/shelf/`: the library (`games.json`), settings,
-covers, the archive lists, and the archive downloads known to be broken.
+covers, the archive lists, the archive downloads known to be broken, and the Steam requirement
+reports (`archive/reports.json`, text only).
 
 ## Disclaimer
 

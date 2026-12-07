@@ -128,6 +128,9 @@ flowboxchild:selected .title { color: #ffffff; }
 .d-dim { color: #747474; font-size: 10pt; }
 .d-head { color: #6a6a6a; font-size: 9.5pt; font-weight: 600; margin-top: 14px; }
 .d-mono { font-family: %(mono)s; font-size: 9.5pt; color: #9a9a9a; }
+.d-fit { color: #e8e8e8; font-weight: 600; margin-top: 8px; }
+.d-fit.d-fit-note { color: #8a8a8a; font-weight: normal; font-size: 10pt; }
+.d-sub { color: #8a8a8a; font-size: 10pt; font-weight: 600; margin-top: 4px; }
 .d-error { background-color: #141414; border-left: 2px solid #b0b0b0; padding: 8px 10px;
     color: #e0e0e0; }
 
@@ -970,6 +973,625 @@ SOURCES = (
 SOURCE_LIMIT = 3000                 # items per source: a grid of more is no use to anybody
 MIN_ITEM_SIZE = 256 * 1024          # smaller items are links, scripts or empty uploads, not games
 OTHER_OS_RE = re.compile(r"\b(windows|win32|win64|macos|osx|android|apk)\b", re.I)
+
+
+# ------------------------------------------------------------------ will it run here?
+# For an archive item: the requirements Steam lists, what players say about performance, and a
+# guess at how well this computer runs it. Reports are text only and are kept REPORT_DAYS; the
+# guess itself is made each time from this computer, since free disk space changes.
+
+REPORTS = os.path.join(ARCHIVE_DIR, "reports.json")
+REPORT_DAYS = 14
+REPORT_MISS_DAYS = 2                # "not on Steam" is asked again sooner
+REPORT_PARTIAL_DAYS = 0.25          # Steam refused some pages (too many requests): try again soon
+REPORT_MAX = 400
+REVIEW_PAGES = 3                    # 10 reviews a page, the most helpful first
+STEAM_STORE = "https://store.steampowered.com"
+STEAM_COMMUNITY = "https://steamcommunity.com"
+
+EDITION_RE = re.compile(r"\s*[-:]?\s*\b(game of the year|goty|definitive|enhanced|complete|collector'?s|"
+                        r"deluxe|anniversary|gold|special|digital deluxe)( edition)?\s*$", re.I)
+
+
+def steam_title(title):
+    """'This War of Mine + 4 DLC' -> 'This War of Mine'; 'Dwarf Fortress v0.40.20' -> 'Dwarf Fortress'."""
+    t = re.sub(r"\s*\+\s*(\d+\s*)?(dlcs?|bonus|soundtrack|ost|extras?|updates?)\b.*$", "", title, flags=re.I)
+    t = re.sub(r"\s+(v|build\s*)?\d+([._]\d+)+[a-z]?\s*$", "", t, flags=re.I)
+    return t.strip(" -_:")
+
+
+def steam_find(title, search=None):
+    """(appid, name) of the Steam game TITLE is, or None. Only a confident match counts:
+    the cover lookup's rule. With no match, an edition suffix is dropped and it tries again."""
+    search = search or steam_search
+    first = steam_title(title)
+    for term in dict.fromkeys((first, EDITION_RE.sub("", first))):
+        if not term:
+            continue
+        hits = search(term)
+        best = max(hits, key=lambda h: similar(term, h[0]), default=None)
+        if best and similar(term, best[0]) >= 0.85:
+            return best[1], best[0]
+    return None
+
+
+def req_fields(text):
+    """Steam's requirement HTML -> [(label, value)]: [('Memory', '2 GB RAM'), ...]."""
+    out = []
+    for li in re.findall(r"<li>(.*?)</li>", text or "", re.S | re.I):
+        m = re.match(r"\s*<strong>\s*(.*?)\s*</strong>(.*)", li, re.S | re.I)
+        if m:
+            key = strip_html(m.group(1)).strip(" :*")
+            val = strip_html(m.group(2)).strip(" :")
+        else:
+            key, val = "", strip_html(li).strip()
+        if val:
+            out.append((key, re.sub(r"\s+", " ", val)))
+    if not out:                                          # some games give a plain paragraph
+        plain = re.sub(r"^\s*(minimum|recommended)\s*:?\s*", "", strip_html(text or ""), flags=re.I)
+        plain = re.sub(r"\s+", " ", plain).strip()
+        if plain:
+            out.append(("", plain))
+    return out
+
+
+def _gb(text):
+    m = re.search(r"(\d+(?:[.,]\d+)?)\s*(tb|gb|mb|g|m)\b", text, re.I)
+    if not m:
+        return None
+    n = float(m.group(1).replace(",", "."))
+    unit = m.group(2).lower()[0]
+    return n * 1024 if unit == "t" else n / 1024 if unit == "m" else n
+
+
+CORE_WORDS = {"single": 1, "dual": 2, "two": 2, "triple": 3, "quad": 4, "four": 4, "hexa": 6, "six": 6,
+              "octa": 8, "eight": 8}
+
+
+def req_needs(fields):
+    """What a requirement list asks for, as numbers: ram/disk in GB, gl (major, minor), vulkan,
+    gpu text, cores, ghz. Missing keys mean the list does not say."""
+    need = {}
+    every = " ".join(v for _k, v in fields)
+    for key, val in fields:
+        k = key.lower()
+        if "memory" in k and "video" not in k and _gb(val):
+            need["ram"] = _gb(val)
+        elif any(w in k for w in ("storage", "hard drive", "hard disk", "disk space", "hdd")) and _gb(val):
+            need["disk"] = _gb(val)
+        elif any(w in k for w in ("graphics", "video", "gpu")):
+            need["gpu"] = val
+        elif any(w in k for w in ("processor", "cpu")):
+            m = re.search(r"\b(single|dual|two|triple|quad|four|hexa|six|octa|eight)[- ]?core", val, re.I)
+            n = re.search(r"\b(\d{1,2})[- ]?cores?\b", val, re.I)
+            if m or n:
+                need["cores"] = CORE_WORDS[m.group(1).lower()] if m else int(n.group(1))
+            ghz = [float(g.replace(",", ".")) for g in re.findall(r"(\d+(?:[.,]\d+)?)\s*ghz", val, re.I)]
+            if ghz:
+                need["ghz"] = min(ghz)
+    gl = re.search(r"open\s*gl\s*(\d)(?:\.(\d))?", every, re.I)
+    if gl:
+        need["gl"] = (int(gl.group(1)), int(gl.group(2) or 0))
+    if re.search(r"\bvulkan\b", every, re.I) and not gl:
+        need["vulkan"] = True
+    return need
+
+
+# Rough speed of graphics chips, about PassMark's 3D score. It is only used to say "this chip
+# is about half of what the game asks for", so a 20% error does not change the answer.
+NV_SCORES = {
+    6600: 50, 6800: 80, 7600: 100, 7800: 150, 7900: 200, 8400: 100, 8500: 120, 8600: 180,
+    8800: 700, 9400: 150, 9500: 250, 9600: 600, 9800: 750,
+    210: 100, 220: 230, 240: 500, 250: 1000, 260: 1400, 275: 1700, 280: 1800, 285: 1900,
+    430: 300, 440: 550, 450: 1300, 460: 2400, 465: 2600, 470: 2900, 480: 3300,
+    520: 250, 530: 300, 545: 700, 550: 1900, 560: 2600, 570: 3800, 580: 4300, 590: 4500,
+    610: 300, 620: 400, 630: 500, 640: 650, 645: 1500, 650: 1800, 660: 4100, 670: 5400, 680: 5900,
+    690: 6500, 710: 450, 720: 700, 730: 800, 740: 1100, 750: 3300, 760: 4900, 770: 6200, 780: 7700,
+    950: 5000, 960: 6000, 970: 9600, 980: 11000, 1030: 2500, 1050: 4800, 1060: 10000, 1070: 13500,
+    1080: 15400, 1630: 4500, 1650: 7800, 1660: 11500, 2050: 6500, 2060: 14000, 2070: 16000,
+    2080: 19000, 3050: 12500, 3060: 17000, 3070: 22000, 3080: 24000, 3090: 26000, 4060: 19500,
+    4070: 26000, 4080: 34000, 4090: 38000,
+}
+AMD_HD_SCORES = {
+    2400: 60, 2600: 150, 3450: 80, 3650: 200, 3850: 500, 3870: 550, 4350: 120, 4550: 150, 4600: 350,
+    4650: 350, 4670: 450, 4770: 900, 4800: 1000, 4830: 900, 4850: 1000, 4870: 1200, 4890: 1300,
+    5450: 200, 5550: 450, 5570: 500, 5600: 800, 5670: 800, 5700: 1400, 5750: 1400, 5770: 1600,
+    5800: 2400, 5830: 2000, 5850: 2400, 5870: 2800, 6450: 300, 6570: 600, 6600: 900, 6670: 900,
+    6700: 1400, 6750: 1400, 6770: 1600, 6790: 1900, 6800: 2100, 6850: 2100, 6870: 2500, 6900: 3200,
+    6950: 3200, 6970: 3500, 7700: 1900, 7730: 900, 7750: 1900, 7770: 2300, 7790: 2800, 7800: 3900,
+    7850: 3900, 7870: 4500, 7900: 4800, 7950: 4800, 7970: 5500,
+}
+AMD_R_SCORES = {
+    "r7 240": 900, "r7 250": 1200, "r7 260": 2300, "r7 260x": 2700, "r7 265": 3600, "r7 360": 2700,
+    "r7 370": 3800, "r9 270": 4400, "r9 270x": 4800, "r9 280": 5300, "r9 280x": 5800, "r9 285": 5500,
+    "r9 290": 7500, "r9 290x": 8000, "r9 380": 5800, "r9 380x": 6300, "r9 390": 8500, "r9 390x": 9000,
+}
+AMD_RX_SCORES = {
+    460: 3300, 470: 6800, 480: 7800, 550: 2800, 560: 3500, 570: 7100, 580: 8600, 590: 9000,
+    5500: 9000, 5600: 12000, 5700: 14000, 6400: 7500, 6500: 8500, 6600: 15000, 6650: 15500,
+    6700: 18000, 6750: 19000, 6800: 22000, 6900: 25000, 7600: 17000, 7700: 24000, 7800: 26000,
+}
+INTEL_HD_SCORES = {
+    2000: 250, 2500: 450, 3000: 400, 4000: 600, 4200: 600, 4400: 650, 4600: 750, 5000: 700,
+    5300: 600, 5500: 800, 6000: 900, 500: 400, 505: 450, 510: 600, 515: 600, 520: 900, 530: 1000,
+    610: 800, 615: 800, 620: 1000, 630: 1200,
+}
+INTEL_UHD_SCORES = {600: 500, 605: 600, 610: 800, 617: 900, 620: 1000, 630: 1300, 730: 1300,
+                    750: 1500, 770: 1700}
+INTEL_NAMED = (("iris xe", 2700), ("iris plus g7", 2000), ("iris plus", 1500), ("iris pro", 1300),
+               ("iris", 1000), ("arc a7", 13000), ("arc a5", 11000), ("arc a3", 6000), ("gma", 40))
+NUM_RE = re.compile(r"\b(\d{3,4})\b(?!\s*(?:mb|gb|mhz|ghz|p\b|x\d))")
+
+
+def gpu_name_score(text):
+    """Score of one graphics chip name, or None if it is not one shelf knows."""
+    t = re.sub(r"\(r\)|\(tm\)|[®™]", " ", text.lower())
+    t = re.sub(r"[^a-z0-9.+ ]", " ", t)
+    t = re.sub(r"\s+", " ", t)
+    ti = 1.2 if re.search(r"\b(ti|super)\b", t) or re.search(r"\d(ti)\b", t) else 1.0
+    if re.search(r"nvidia|geforce|\bgtx?\b|\bgts\b|\brtx\b|quadro", t):
+        for n in NUM_RE.findall(re.sub(r"(\d)ti\b", r"\1 ti", t)):
+            if int(n) in NV_SCORES:
+                return round(NV_SCORES[int(n)] * ti)
+    if "intel" not in t and re.search(r"radeon|\bamd\b|\bati\b|\brx\b|\br[579] \d|\bhd \d{4}\b|\bvega\b", t):
+        m = re.search(r"\brx ?(\d{3,4})\b", t)
+        if m and int(m.group(1)) in AMD_RX_SCORES:
+            return round(AMD_RX_SCORES[int(m.group(1))] * (1.1 if re.search(r"\bxt\b", t) else 1.0))
+        m = re.search(r"\b(r[79]) ?(\d{3})(x?)\b", t)
+        if m and "%s %s%s" % m.groups() in AMD_R_SCORES:
+            return AMD_R_SCORES["%s %s%s" % m.groups()]
+        m = re.search(r"\bvega ?(\d+)\b", t)
+        if m:
+            n = int(m.group(1))
+            return {56: 12000, 64: 13500}.get(n, 250 * n if n <= 11 else None)
+        if re.search(r"\bx1[3-9]\d\d\b", t):
+            return 80
+        for n in NUM_RE.findall(t):
+            if int(n) in AMD_HD_SCORES:
+                return AMD_HD_SCORES[int(n)]
+    if re.search(r"intel|\buhd\b|\bhd graphics\b|\biris\b|\bgma\b|\barc a\d", t):
+        for name, score in INTEL_NAMED:
+            if name in t:
+                return score
+        m = re.search(r"\buhd(?: graphics)? ?(\d{3})\b", t)
+        if m:
+            return INTEL_UHD_SCORES.get(int(m.group(1)), 1000)
+        m = re.search(r"\bhd(?: graphics)? ?(\d{3,4})\b", t)
+        if m and int(m.group(1)) in INTEL_HD_SCORES:
+            return INTEL_HD_SCORES[int(m.group(1))]
+        if "uhd" in t:
+            return 1200
+        return 300                                  # "Intel HD Graphics": first generation
+    if re.search(r"\b(integrated|onboard|on-board)\b", t):
+        return 300
+    return None
+
+
+def gpu_need(text):
+    """(score, chip text, sure) for a Graphics requirement. Of 'GTX 460 / Radeon HD 7800' the
+    lower one counts: either is enough. Without a chip, video memory or DirectX hint at an era."""
+    if not text:
+        return None
+    found = []
+    for alt in re.split(r"\s*(?:/|\bor\b|,|;|\||\bor better\b)\s*", text, flags=re.I):
+        s = gpu_name_score(alt)
+        if s:
+            chip = re.search(r"(nvidia|geforce|gtx|gts|\bgt\b|rtx|quadro|radeon|amd|ati\b|intel|iris|uhd|"
+                             r"\bhd\b|vega|\brx\b|\br[579]\b|integrated|onboard).*", alt, re.I)
+            found.append((s, (chip.group(0) if chip else alt).strip(" .")))
+    if found:
+        s, name = min(found)
+        return s, name, True
+    vram = re.search(r"(\d+(?:\.\d+)?)\s*(gb|mb)\b", text, re.I)
+    if vram:
+        mb = float(vram.group(1)) * (1024 if vram.group(2).lower() == "gb" else 1)
+        return min(round(mb * 1.5), 6000), "%s %s of video memory" % vram.groups(), False
+    dx = re.search(r"directx\s*(\d+)", text, re.I)
+    if dx:
+        era = {9: 300, 10: 600, 11: 1200, 12: 3000}.get(int(dx.group(1)))
+        if era:
+            return era, "DirectX %s" % dx.group(1), False
+    return None
+
+
+PERF_GOOD_RE = re.compile(
+    r"\b((?:runs?|running|works?|working) (?:really |very |super |pretty |just |totally )?(?:great|well|fine|"
+    r"smooth(?:ly)?|perfectly|flawlessly|good|buttery)|smooth(?:ly)? (?:as|on|at|even)|"
+    r"(?:perfectly|totally|very|completely) playable|well[- ]optimi[sz]ed|(?:good|great|solid|excellent) "
+    r"(?:performance|optimi[sz]ation|framerate|frame rate|fps)|stable \d+ ?fps|solid \d+ ?fps|"
+    r"runs on (?:a |my |any )?(?:potato|toaster|anything|old)|no (?:performance |fps )?(?:issues|problems))",
+    re.I)
+PERF_BAD_RE = re.compile(
+    r"\b(stutter\w*|laggy|lags|lagging|fps drops?|frame ?(?:rate )?drops?|poorly optimi[sz]ed|"
+    r"bad(?:ly)? optimi[sz]ed|unoptimi[sz]ed|optimi[sz]ation is (?:bad|terrible|awful|horrible)|"
+    r"performance (?:(?:is|was) )?(?:not (?:great|good)|poor|bad|terrible|awful|horrible|issues|problems)|"
+    r"(?:poor|bad|terrible|awful|horrible) (?:performance|fps|framerate)|runs? (?:poorly|badly|terribly|"
+    r"slow(?:ly)?|like (?:crap|garbage|a slideshow))|lag spikes?|low fps|unplayable)", re.I)
+LOW_END_RE = re.compile(
+    r"\b(laptop|notebook|integrated|igpu|intel hd|intel uhd|iris|potato|toaster|low[- ]end|"
+    r"old (?:pc|computer|laptop|machine|rig)|steam ?deck|chromebook)\b", re.I)
+NEGATED_RE = re.compile(r"\b(no|not|never|nor|without|zero|any|hardly|barely|cannot|"
+                        r"(?:do|does|did|is|was|were|are|ca|could|would|should|wo|have|has|had|ai)n['’]?t)"
+                        r"\W+(?:\w+\W+)?$", re.I)
+
+
+FPS_RE = re.compile(r"\b(\d{1,3}) ?-? ?fps\b", re.I)
+
+
+def perf_matches(text):
+    """(good, bad) mentions of performance in one text, skipping 'no lag' and 'didn't stutter'.
+    A frame rate counts too: 45 fps and up is good, 25 and below is bad."""
+    def kept(ms):
+        return [m for m in ms if not NEGATED_RE.search(text[max(0, m.start() - 20):m.start()])]
+    good, bad = kept(PERF_GOOD_RE.finditer(text)), kept(PERF_BAD_RE.finditer(text))
+    for m in FPS_RE.finditer(text):
+        n = int(m.group(1))
+        if n >= 45 and not any(b.start() <= m.start() < b.end() + 20 for b in bad):
+            good.append(m)
+        elif 0 < n <= 25:
+            bad.append(m)
+    return good, bad
+
+
+def sentence_at(text, pos, limit=170):
+    start = max(text.rfind(c, 0, pos) for c in ".!?\n") + 1
+    ends = [i for i in (text.find(c, pos) for c in ".!?\n") if i != -1]
+    out = text[start:(min(ends) + 1) if ends else len(text)].strip()
+    if len(out) > limit:
+        out = out[:limit].rsplit(" ", 1)[0] + "…"
+    return out
+
+
+def review_signal(reviews):
+    """reviews: [{"up": bool, "hours": float, "text": str}] -> counts of reviews that talk about
+    performance, and up to three short quotes, low-end hardware first."""
+    out = {"seen": len(reviews), "pos": 0, "neg": 0, "mixed": 0, "lowend_pos": 0, "lowend_neg": 0,
+           "quotes": []}
+    picks = []
+    for r in reviews:
+        text = r.get("text") or ""
+        good, bad = perf_matches(text)
+        if not good and not bad:
+            continue
+        low = bool(LOW_END_RE.search(text))
+        if good and not bad:
+            out["pos"] += 1
+            out["lowend_pos"] += low
+            kind = "good"
+        elif bad and not good:
+            out["neg"] += 1
+            out["lowend_neg"] += low
+            kind = "bad"
+        else:
+            out["mixed"] += 1
+            kind = "mixed"
+        m = min(good + bad, key=lambda x: x.start())
+        low_m = LOW_END_RE.search(text)
+        at = low_m.start() if low_m and abs(low_m.start() - m.start()) < 160 else m.start()
+        quote = {"text": sentence_at(text, at), "kind": kind}
+        quote.update({k: r[k] for k in ("up", "hours", "year", "url") if r.get(k) is not None})
+        picks.append((not low, kind == "mixed", -len(good + bad), quote))
+    picks.sort(key=lambda p: p[:3])
+    out["quotes"] = [p[3] for p in picks[:3]]
+    return out
+
+
+def steam_cards(page):
+    """Reviews on a Steam community review page: [{"up", "hours", "text"}]."""
+    out = []
+    for card in page.split('class="apphub_Card ')[1:]:
+        title = re.search(r'<div class="title">(.*?)</div>', card, re.S)
+        hours = re.search(r'<div class="hours">\s*([\d.,]+)', card)
+        body = re.search(r'<div class="apphub_CardTextContent">(.*?)</div>\s*</div>', card, re.S)
+        if not body:
+            continue
+        text = re.sub(r'<div class="date_posted">.*?</div>', " ", body.group(1), flags=re.S)
+        text = re.sub(r'<div class="early_access_review">.*?</div>', " ", text, flags=re.S)
+        text = html.unescape(re.sub(r"<br\s*/?>", "\n", text))
+        text = re.sub(r"[ \t]+", " ", re.sub(r"<[^>]+>", " ", text)).strip()
+        out.append({"up": bool(title and "not recommended" not in title.group(1).lower()),
+                    "hours": float(hours.group(1).replace(",", "")) if hours else None, "text": text})
+    return out
+
+
+FORUM_QUERIES = ("integrated graphics", "laptop")   # where weak hardware gets talked about
+
+
+def steam_forum(page):
+    """Threads on a Steam discussion search page: [{"text", "title", "year", "url"}]; text is the
+    title and the opening post, which Steam puts in the hover tooltip."""
+    out = []
+    for block in page.split('<div class="post_searchresult">')[1:]:
+        title = re.search(r'class="forum_topic_name[^"]*">(.*?)</div>', block, re.S)
+        tip = re.search(r'data-tooltip-forum="(.*?)"\s*>', block, re.S)
+        url = re.search(r'class="forum_topic_overlay" href="([^"]+)"', block)
+        when = re.search(r'data-timestamp="(\d+)"', block)
+        if not title:
+            continue
+        name = html.unescape(re.sub(r"<[^>]+>", "", title.group(1))).strip()
+        body = ""
+        if tip:
+            inner = html.unescape(tip.group(1))
+            m = re.search(r'class="topic_hover_text">(.*?)</div>', inner, re.S)
+            body = html.unescape(re.sub(r"<[^>]+>", " ", m.group(1))).strip() if m else ""
+        out.append({"text": re.sub(r"[ \t]+", " ", "%s.\n%s" % (name.rstrip(".?!"), body)).strip(),
+                    "title": name, "url": url.group(1) if url else None,
+                    "year": time.gmtime(int(when.group(1))).tm_year if when else None})
+    return out
+
+
+def steam_report(title, get=None, search=None):
+    """Everything shelf shows about TITLE from Steam, or {"none": reason}. Network errors go up
+    to the caller: an unreachable Steam is not 'not on Steam'."""
+    get = get or (lambda url, limit: http_get(url, limit))
+    found = steam_find(title, search)
+    if not found:
+        return {"none": "not found on Steam"}
+    appid, name = found
+    data = json.loads(get("%s/api/appdetails?appids=%d&cc=us&l=english" % (STEAM_STORE, appid), 8 << 20))
+    data = (data.get(str(appid)) or {}).get("data") or {}
+    if not data:
+        return {"none": "Steam has no store page for it", "appid": appid, "name": name}
+    reqs = {"which": None, "minimum": [], "recommended": []}
+    for which, key in (("linux", "linux_requirements"), ("windows", "pc_requirements")):
+        block = data.get(key)
+        if isinstance(block, dict):
+            low, high = req_fields(block.get("minimum")), req_fields(block.get("recommended"))
+            if low or high:
+                reqs = {"which": which, "minimum": low, "recommended": high}
+                break
+    year = re.search(r"\b(19|20)\d\d\b", (data.get("release_date") or {}).get("date") or "")
+    report = {"appid": appid, "name": data.get("name") or name, "year": int(year.group(0)) if year else None,
+              "linux": bool((data.get("platforms") or {}).get("linux")), "reqs": reqs}
+    try:
+        hist = json.loads(get("%s/appreviewhistogram/%d?l=english&review_score_preference=0"
+                              % (STEAM_STORE, appid), 2 << 20))
+        rollups = (hist.get("results") or {}).get("rollups") or []
+        report["votes"] = {"up": sum(int(r.get("recommendations_up") or 0) for r in rollups),
+                           "down": sum(int(r.get("recommendations_down") or 0) for r in rollups)}
+    except (*NET_ERRORS, *DATA_ERRORS):
+        report["partial"] = True
+    reviews, seen, cursor = [], set(), None
+    for p in range(1, REVIEW_PAGES + 1):
+        args = {"userreviewsoffset": (p - 1) * 10, "p": p, "numperpage": 10, "browsefilter": "toprated",
+                "appid": appid, "appHubSubSection": 10, "l": "english", "filterLanguage": "english",
+                "forceanon": 1}
+        if cursor:
+            args["userreviewscursor"] = cursor     # without it every page is the first one again
+        try:
+            page = get("%s/app/%d/homecontent/?%s" % (STEAM_COMMUNITY, appid, urllib.parse.urlencode(args)),
+                       4 << 20).decode("utf-8", "replace")
+        except (*NET_ERRORS, ValueError):
+            report["partial"] = True
+            break
+        more = [r for r in steam_cards(page) if r["text"] not in seen]
+        seen.update(r["text"] for r in more)
+        reviews += more
+        m = re.search(r'name="userreviewscursor" value="([^"]*)"', page)
+        if len(more) < 10 or not m or m.group(1) == cursor:
+            break
+        cursor = m.group(1)
+    report["players"] = review_signal(reviews)
+    threads, urls = [], set()
+    for term in FORUM_QUERIES:
+        q = urllib.parse.urlencode({"q": term, "gidforum": "", "include_deleted": 0})
+        try:
+            page = get("%s/app/%d/discussions/search/?%s" % (STEAM_COMMUNITY, appid, q), 4 << 20)
+        except (*NET_ERRORS, ValueError):
+            report["partial"] = True
+            break
+        for t in steam_forum(page.decode("utf-8", "replace")):
+            if t["url"] not in urls:
+                urls.add(t["url"])
+                threads.append(t)
+    report["forum"] = review_signal(threads)
+    return report
+
+
+def load_reports():
+    try:
+        with open(REPORTS, encoding="utf-8") as f:
+            data = json.load(f)
+        return data["items"] if data.get("version") == 1 and isinstance(data.get("items"), dict) else {}
+    except (OSError, *DATA_ERRORS):
+        return {}
+
+
+def cached_report(ident, now=None):
+    e = load_reports().get(ident)
+    if not isinstance(e, dict) or not isinstance(e.get("report"), dict):
+        return None
+    days = (REPORT_MISS_DAYS if "none" in e["report"] else
+            REPORT_PARTIAL_DAYS if e["report"].get("partial") else REPORT_DAYS)
+    return e["report"] if (now or time.time()) - e.get("at", 0) < days * 86400 else None
+
+
+REPORTS_LOCK = threading.Lock()     # lookups for several items can finish at once
+
+
+def save_report(ident, report, now=None):
+    with REPORTS_LOCK:
+        items = load_reports()
+        items[ident] = {"at": now or time.time(), "report": report}
+        if len(items) > REPORT_MAX:
+            for k in sorted(items, key=lambda k: items[k].get("at", 0))[:len(items) - REPORT_MAX]:
+                del items[k]
+        os.makedirs(ARCHIVE_DIR, exist_ok=True)
+        tmp = REPORTS + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump({"version": 1, "items": items}, f, ensure_ascii=False)
+        os.replace(tmp, REPORTS)
+
+
+def item_report(ident, title):
+    """The report for an archive item: from the cache, or looked up and kept."""
+    report = cached_report(ident)
+    if report is None:
+        report = steam_report(title)
+        save_report(ident, report)
+    return report
+
+
+def host_specs(run=subprocess.run):
+    """This computer, for the guess: graphics chip and its score, OpenGL version, Vulkan,
+    memory in GB, physical cores and clock in GHz. Unknown parts are None."""
+    spec = {"gpu": None, "gpu_score": None, "gl": None, "vulkan": None, "ram": None, "cores": None,
+            "ghz": None, "cpu": None}
+    with contextlib.suppress(OSError, ValueError):
+        with open("/proc/meminfo") as f:
+            spec["ram"] = int(re.search(r"MemTotal:\s*(\d+)", f.read()).group(1)) / 1024 / 1024
+    with contextlib.suppress(OSError, AttributeError):
+        with open("/proc/cpuinfo") as f:
+            info = f.read()
+        spec["cpu"] = re.search(r"model name\s*:\s*(.*)", info).group(1).strip()
+        cores = {(p, c) for p, c in re.findall(r"physical id\s*:\s*(\d+).*?core id\s*:\s*(\d+)", info, re.S)}
+        spec["cores"] = len(cores) or os.cpu_count()
+        base = re.search(r"@\s*([\d.]+)\s*GHz", spec["cpu"])
+        spec["ghz"] = float(base.group(1)) if base else None
+    with contextlib.suppress(OSError, ValueError):
+        with open("/sys/devices/system/cpu/cpu0/cpufreq/cpuinfo_max_freq") as f:
+            spec["ghz"] = max(spec["ghz"] or 0, int(f.read()) / 1e6) or None
+    with contextlib.suppress(OSError, subprocess.SubprocessError):
+        out = run(["glxinfo", "-B"], capture_output=True, text=True, timeout=8).stdout
+        m = re.search(r"OpenGL renderer string:\s*(.*)", out)
+        spec["gpu"] = m.group(1).strip() if m else None
+        gls = re.findall(r"OpenGL (?:core profile )?version string:\s*(\d+)\.(\d+)", out)
+        spec["gl"] = max((int(a), int(b)) for a, b in gls) if gls else None
+    if not spec["gpu"]:
+        with contextlib.suppress(OSError, subprocess.SubprocessError):
+            out = run(["lspci", "-mm"], capture_output=True, text=True, timeout=8).stdout
+            m = re.search(r'"(?:VGA compatible controller|3D controller|Display controller)"\s*"([^"]*)"\s*"([^"]*)"', out)
+            spec["gpu"] = "%s %s" % m.groups() if m else None
+    if spec["gpu"]:
+        spec["gpu_score"] = gpu_name_score(spec["gpu"])
+    icds = [d for d in ("/usr/share/vulkan/icd.d", "/etc/vulkan/icd.d") if os.path.isdir(d) and os.listdir(d)]
+    spec["vulkan"] = True if icds else None
+    return spec
+
+
+FIT_HEADLINES = {
+    4: "Runs well here",
+    3: "Should run fine here",
+    2: "Playable here on lower settings",
+    1: "May be too slow here",
+    0: "Will not run here",
+}
+
+
+def short_gpu(name):
+    t = re.sub(r"\(r\)|\(tm\)|[®™]|\bmesa\b|\bcorporation\b|\bgraphics\b", " ", name or "", flags=re.I)
+    t = re.sub(r"\s*\(.*?\)\s*", " ", t)
+    return re.sub(r"\s+", " ", t).strip() or "this computer's graphics"
+
+
+def fit_report(report, host, free_gb=None):
+    """The guess under the Install button: {"level": 0-4 or None, "headline", "lines": [(mark, text)]}.
+    mark is ✓ (fine), ✗ (blocks), ~ (weak), • (a note)."""
+    reqs = report.get("reqs") or {}
+    low, high = req_needs(reqs.get("minimum") or []), req_needs(reqs.get("recommended") or [])
+    lines, fails, level = [], [], None
+
+    def mb(gb):
+        return ("%.1f GB" % gb).replace(".0 GB", " GB") if gb >= 1 else "%d MB" % round(gb * 1024)
+
+    if low.get("ram") and host.get("ram"):
+        ok = host["ram"] + 0.3 >= low["ram"]            # "8 GB" machines show 7.7 GB
+        lines.append(("✓" if ok else "✗", "Memory: %s here, it asks for %s" % (mb(host["ram"]), mb(low["ram"]))))
+        if not ok:
+            fails.append("not enough memory")
+    disk = low.get("disk") or high.get("disk")
+    if disk and free_gb is not None:
+        ok = free_gb >= disk
+        lines.append(("✓" if ok else "✗", "Disk: %s free, it needs %s" % (mb(free_gb), mb(disk))))
+        if not ok:
+            fails.append("not enough free disk space")
+    if low.get("gl") and host.get("gl"):
+        ok = tuple(host["gl"]) >= tuple(low["gl"])
+        lines.append(("✓" if ok else "✗", "OpenGL %d.%d here, it needs %d.%d" % (*host["gl"], *low["gl"])))
+        if not ok:
+            fails.append("OpenGL %d.%d is too old" % tuple(host["gl"]))
+    if low.get("vulkan"):
+        if host.get("vulkan"):
+            lines.append(("✓", "Vulkan: available here"))
+        else:
+            lines.append(("~", "It needs Vulkan; shelf found no Vulkan driver here"))
+    if low.get("cores") and host.get("cores"):
+        ok = host["cores"] >= low["cores"]
+        lines.append(("✓" if ok else "~", "Processor: %d cores here, it asks for %d" % (host["cores"], low["cores"])))
+    if low.get("ghz") and host.get("ghz") and host["ghz"] * 1.25 < low["ghz"]:
+        lines.append(("~", "Processor: it asks for %.1f GHz; this one is rated %.1f GHz" % (low["ghz"], host["ghz"])))
+
+    need_lo, need_hi = gpu_need(low.get("gpu")), gpu_need(high.get("gpu"))
+    have = host.get("gpu_score")
+    here = short_gpu(host.get("gpu"))
+    if re.search(r"llvmpipe|softpipe|swrast|software rasterizer", host.get("gpu") or "", re.I):
+        level = 1
+        lines.append(("✗", "Graphics: %s draws in software, without the graphics chip; games run very "
+                           "slowly until the graphics driver works" % here))
+    elif have and need_lo:
+        r = have / need_lo[0]
+        rr = have / need_hi[0] if need_hi else None
+        if rr is not None and rr >= 1:
+            level = 4
+        elif r >= 1.3:
+            level = 3
+        elif r >= 0.9:
+            level = 2
+        else:
+            level = 1
+        if need_lo[2]:
+            text = "Graphics: %s is about %.1f× the minimum (%s)" % (here, r, need_lo[1])
+        else:
+            text = "Graphics: the minimum names no chip, only %s; %s %s" % (
+                need_lo[1], here, "should be well above that" if r >= 1.3 else "is around that")
+        if need_hi and need_hi[2]:
+            text += ", %.1f× the recommended (%s)" % (rr, need_hi[1])
+        lines.append(("✓" if level >= 3 else "~", text))
+        if not need_lo[2] and level < 3:
+            level = 2                                   # a memory size or DirectX alone: no harsher than this
+    elif low.get("gpu") and not have:
+        lines.append(("•", "Graphics: shelf doesn't know how fast %s is" % here))
+    elif low.get("gpu"):
+        lines.append(("•", "Graphics: it asks for %s; shelf can't rate that" % low["gpu"]))
+    if level is None and report.get("year") and report["year"] <= 2012 and not fails:
+        level = 3
+        lines.append(("•", "Released in %d: computers from the last few years usually run it" % report["year"]))
+
+    p, f = report.get("players") or {}, report.get("forum") or {}
+    for sig, what in ((p, "Reviews: %d of the %d read talk about performance"),
+                      (f, "Forums: %d of %d threads about laptops and integrated graphics talk about performance")):
+        talk = sig.get("pos", 0) + sig.get("neg", 0) + sig.get("mixed", 0)
+        if talk:
+            text = (what % (talk, sig.get("seen", 0))) + ": %d good, %d bad" % (sig.get("pos", 0), sig.get("neg", 0))
+            if sig.get("mixed"):
+                text += ", %d mixed" % sig["mixed"]
+            lines.append(("•", text))
+    low_pos = p.get("lowend_pos", 0) + f.get("lowend_pos", 0)
+    low_neg = p.get("lowend_neg", 0) + f.get("lowend_neg", 0)
+    if level in (1, 2) and low_pos >= 2 and low_pos > low_neg:
+        level += 1
+        lines.append(("•", "Raised a step: players run it on laptops or integrated graphics"))
+    elif level is not None and level >= 3 and (
+            (p.get("neg", 0) >= 3 and p["neg"] > p.get("pos", 0) * 2) or (low_neg >= 4 and not low_pos)):
+        level -= 1
+        lines.append(("•", "Lowered a step: players report performance problems"
+                      + (" on weak hardware" if low_neg >= 4 else "")))
+    v = report.get("votes") or {}
+    if v.get("up", 0) + v.get("down", 0) >= 10:
+        total = v["up"] + v["down"]
+        lines.append(("•", "Steam: %d%% of %s reviews are positive" % (round(100 * v["up"] / total),
+                                                                     "{:,}".format(total))))
+    if fails:
+        level = 0
+    if level is None:
+        headline = "Can't tell how well it runs here"
+        if not reqs.get("which"):
+            headline += ": Steam lists no requirements"
+    else:
+        headline = FIT_HEADLINES[level] + (": " + ", ".join(fails) if fails else "")
+    if reqs.get("which") == "windows":
+        lines.append(("•", "Steam lists only Windows requirements; the Linux version is usually similar"))
+    return {"level": level, "headline": headline, "lines": lines}
 
 
 class Cancelled(Exception):
@@ -3145,7 +3767,7 @@ class ArchivePane(Gtk.ScrolledWindow):
 
     def __init__(self, actions):
         super().__init__(hscrollbar_policy=Gtk.PolicyType.NEVER)
-        self.actions = actions      # install(ident, choice), cancel(ident), library(ident, gid), web(ident)
+        self.actions = actions      # install(ident, choice), cancel(ident), library(ident, gid), web(ident), open(uri)
         self.item, self.logo_for = None, None
         self.cands, self.sig, self.main, self.ticked, self.touched = [], None, None, set(), False
         self.installed, self.ready, self.busy = {"files": {}, "added": set()}, False, False
@@ -3171,15 +3793,25 @@ class ArchivePane(Gtk.ScrolledWindow):
         self.progress = Gtk.ProgressBar(show_text=True)
         self.progress.set_no_show_all(True)
         self.state = label("", "d-line", wrap=True, selectable=True)
+        # how well it runs here: the guess right under the button, its reasons, then the details
+        self.fit = label("", "d-fit", wrap=True)
+        self.fit_lines = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2)
         self.files_head = label("DOWNLOAD", "d-head")
         self.files = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2)
         self.where = label("", "d-dim", wrap=True)
+        self.req_head = label("REQUIREMENTS", "d-head")
+        self.req = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2)
+        self.say_head = label("WHAT PLAYERS SAY", "d-head")
+        self.say = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
         self.desc_head = label("ABOUT", "d-head")
         self.desc = label("", "d-dim", wrap=True, selectable=True)
         self.shots_head = label("SCREENSHOTS", "d-head")
         self.shots = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
+        self.report_widgets = (self.fit, self.fit_lines, self.req_head, self.req, self.say_head, self.say)
+        self.report_sig = None
         for w in (self.cover, self.title, self.version, self.facts, btns, self.progress, self.state,
-                  self.files_head, self.files, self.where, self.shots_head, self.shots,
+                  self.fit, self.fit_lines, self.files_head, self.files, self.where,
+                  self.req_head, self.req, self.say_head, self.say, self.shots_head, self.shots,
                   self.desc_head, self.desc):
             box.pack_start(w, False, False, 0)
         self.blank = label("Select a game to see what it is and to install it.", "d-dim", wrap=True)
@@ -3366,13 +3998,92 @@ class ArchivePane(Gtk.ScrolledWindow):
         self.cover.set_from_surface(Gdk.cairo_surface_create_from_pixbuf(small, scale, None))
         self.cover.show()
 
+    METER = {0: "○○○○", 1: "●○○○", 2: "●●○○", 3: "●●●○", 4: "●●●●"}
+
+    def show_report(self, ident, report, host, free_gb):
+        """The guess under the button and the REQUIREMENTS and WHAT PLAYERS SAY sections.
+        report: None (nothing to show), "loading", {"offline"}, {"error"}, {"none"} or a Steam report."""
+        if not self.item or ident != self.item["id"]:
+            return
+        sig = (ident, id(report), id(host), round(free_gb or 0))
+        if sig == self.report_sig:
+            return
+        self.report_sig = sig
+        for box in (self.fit_lines, self.req, self.say):
+            for c in box.get_children():
+                box.remove(c)
+        for w in self.report_widgets:
+            w.hide()
+        ctx = self.fit.get_style_context()
+        ctx.remove_class("d-fit-note")
+        if report is None:
+            return
+        if not isinstance(report, dict) or report.get("offline") or report.get("error") or "none" in report:
+            ctx.add_class("d-fit-note")
+            if report == "loading":
+                text = "Checking Steam for its requirements…"
+            elif report.get("offline"):
+                text = "Requirements are looked up when shelf is online."
+            elif report.get("error"):
+                text = "Could not reach Steam for its requirements: %s" % report["error"]
+            else:
+                text = "No requirements to compare: %s." % report["none"]
+            self.fit.set_text(text)
+            self.fit.show()
+            return
+        guess = fit_report(report, host or {}, free_gb)
+        meter = self.METER.get(guess["level"], "")
+        self.fit.set_text(("%s  %s" % (meter, guess["headline"])).strip())
+        self.fit.show()
+        for mark, text in guess["lines"]:
+            row = label("%s  %s" % (mark, text), "d-line" if mark == "✗" else "d-dim", wrap=True)
+            self.fit_lines.pack_start(row, False, False, 0)
+        self.fit_lines.show_all()
+
+        reqs = report.get("reqs") or {}
+        if reqs.get("which"):
+            for head, fields in (("Minimum", reqs.get("minimum")), ("Recommended", reqs.get("recommended"))):
+                if not fields:
+                    continue
+                self.req.pack_start(label(head, "d-sub"), False, False, 0)
+                for key, val in fields:
+                    self.req.pack_start(label("%s: %s" % (key, val) if key else val, "d-dim", wrap=True,
+                                              selectable=True), False, False, 0)
+        source = label("", "d-dim", wrap=True)
+        url = "%s/app/%d/" % (STEAM_STORE, report["appid"])
+        where = {"linux": "Linux", "windows": "Windows"}.get(reqs.get("which"), "")
+        source.set_markup("From the %s<a href=\"%s\">Steam page</a> of %s" % (
+            where + " requirements on the " if where else "", GLib.markup_escape_text(url),
+            GLib.markup_escape_text(report.get("name") or "the game")))
+        source.connect("activate-link", lambda _l, uri: self.actions["open"](uri) or True)
+        source.set_margin_top(4)
+        self.req.pack_start(source, False, False, 0)
+        self.req_head.show()
+        self.req.show_all()
+
+        quotes = [(q, "review") for q in (report.get("players") or {}).get("quotes") or []][:2]
+        quotes += [(q, "forum") for q in (report.get("forum") or {}).get("quotes") or []][:3 - len(quotes)]
+        for q, kind in quotes:
+            if kind == "review":
+                whence = "Steam review · %s%s" % ("recommends it" if q.get("up") else "does not recommend it",
+                                                  " · %s h played" % format(q["hours"], ".0f") if q.get("hours") else "")
+            else:
+                whence = "Steam forum%s" % (" · %d" % q["year"] if q.get("year") else "")
+            one = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=1)
+            one.pack_start(label("“%s”" % q["text"], "d-line", wrap=True, selectable=True), False, False, 0)
+            one.pack_start(label(whence, "d-dim"), False, False, 0)
+            self.say.pack_start(one, False, False, 0)
+        if quotes:
+            self.say_head.show()
+            self.say.show_all()
+
     def show_item(self, item, meta, job, installed, games_dir, sources=""):
         """meta: None while loading, else {"payloads": [...], "peeking": n, "description": str,
         "error": str}. installed: {"files": {download name or '': gid}, "added": {download names}}."""
         new = self.item is None or item["id"] != self.item["id"]
         if self.item is None:
             for w in self.box.get_children():
-                w.set_visible(w not in (self.blank, self.cover, self.progress))
+                w.set_visible(w not in (self.blank, self.cover, self.progress, *self.report_widgets))
         self.item, self.games_dir, self.installed = item, games_dir, installed
         if new:
             self.cover.clear()
@@ -3380,6 +4091,7 @@ class ArchivePane(Gtk.ScrolledWindow):
             self.logo_for = None
             self.clear_shots()
             self.cands, self.sig, self.touched = [], None, False
+            self.show_report(item["id"], None, None, None)
         self.shots_head.set_visible(bool(self.shots.get_children()))
         self.title.set_text(item["title"])
         kind = {"addon": "add-on", "extras": "extras"}.get(item.get("kind"), "")
@@ -4813,6 +5525,7 @@ class Shelf(Gtk.Window):
         self.catalog, self.catalog_by_id, self.catalog_time = [], {}, 0.0
         self.catalog_entries, self.catalog_loading, self.catalog_again = {}, False, False
         self.acards, self.ia_meta, self.ia_logo = {}, {}, {}
+        self.reports, self.host, self.host_asked = {}, None, False
         self.jobs, self.job_queue, self.job_thread = {}, queue.Queue(), None
         self.thumbs = ThumbLoader(self.on_thumb)
         self.visible_job = 0
@@ -4871,7 +5584,8 @@ class Shelf(Gtk.Window):
         self.apane = ArchivePane({
             "install": self.start_install, "cancel": self.cancel_install,
             "library": lambda ident, gid=None: self.show_in_library(ident, gid),
-            "web": lambda ident: self.open_uri("%s/details/%s" % (ARCHIVE_URL, ident))})
+            "web": lambda ident: self.open_uri("%s/details/%s" % (ARCHIVE_URL, ident)),
+            "open": self.open_uri})
 
     # -------------------------------------------------- sources
 
@@ -5173,6 +5887,7 @@ class Shelf(Gtk.Window):
         ident = self.archive_selected()
         if not ident:
             return
+        self.want_report(ident)
         if ident not in self.ia_meta:
             self.ia_meta[ident] = None
             spawn(ia_metadata, lambda res, err, i=ident: self.got_metadata(i, res, err), ident)
@@ -5180,6 +5895,46 @@ class Shelf(Gtk.Window):
         else:
             self.update_archive_pane()
             self.load_shots(ident)
+
+    def want_report(self, ident):
+        """Steam requirements and players' words for a game in the archive, looked up once in the
+        background (kept REPORT_DAYS); offline, only what was kept before is shown."""
+        item = self.catalog_by_id.get(ident) or {}
+        if item.get("kind", "game") != "game":
+            return
+        if not self.host_asked:
+            self.host_asked = True
+            spawn(host_specs, lambda res, err: self.got_host(res))
+        old = self.reports.get(ident)
+        if old is not None and not (isinstance(old, dict) and (old.get("error") or old.get("offline"))):
+            return
+        if not self.online():
+            self.reports[ident] = cached_report(ident) or {"offline": True}
+            return
+        self.reports[ident] = "loading"
+        spawn(item_report, lambda res, err, i=ident: self.got_report(i, res, err), ident, item["title"])
+
+    def got_host(self, res):
+        self.host = res or {}
+        self.update_archive_pane()
+
+    def got_report(self, ident, res, err):
+        self.reports[ident] = res if isinstance(res, dict) and not err else {"error": str(err or "no answer")}
+        if self.archive_selected() == ident:
+            self.update_archive_pane()
+
+    def push_report(self, ident):
+        item = self.catalog_by_id.get(ident) or {}
+        report = self.reports.get(ident) if item.get("kind", "game") == "game" else None
+        if isinstance(report, dict) and "reqs" in report and self.host is None:
+            report = "loading"                      # this computer is still being looked at
+        free = None
+        path = self.games_dir()
+        while path and not os.path.isdir(path):
+            path = os.path.dirname(path)
+        with contextlib.suppress(OSError):
+            free = shutil.disk_usage(path or HOME).free / 2 ** 30
+        self.apane.show_report(ident, report, self.host, free)
 
     def got_metadata(self, ident, res, err):
         item = self.catalog_by_id.get(ident) or {}
@@ -5267,6 +6022,7 @@ class Shelf(Gtk.Window):
         names = {s["id"]: s["name"] for s in source_list(self.settings)}
         self.apane.show_item(item, self.ia_meta.get(ident), self.jobs.get(ident), installed, self.games_dir(),
                              ", ".join(names.get(s, s) for s in item.get("src") or []))
+        self.push_report(ident)
         old = self.archive_history(ident)
         if old and not installed["files"] and not self.apane.state.get_text():
             self.apane.state.set_text(
