@@ -957,10 +957,20 @@ CATALOG = os.path.join(ARCHIVE_DIR, "catalog.json")
 CATALOG_MAX_AGE = 86400
 PAYLOAD_EXT = (".sh", ".run", ".tar.xz", ".txz", ".tar.gz", ".tgz", ".tar.zst", ".tar.bz2", ".tar",
                ".zip", ".7z")
+# Windows items also come as RAR archives, CD images and bare programs. 7z opens the first two
+# inside the sandbox without running anything; a program is kept as it is, for gom and Wine.
+WINDOWS_EXT = PAYLOAD_EXT + (".rar", ".iso", ".exe")
 IDENT_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
+# Titles that name cracks, repacks, cheat tools or warez groups. Their programs are altered by
+# third parties, the usual way malware travels with games, so no source lists them.
+UNSAFE_WORDS = ("crack", "cracked", "cracks", "repack", "repacks", "keygen", "trainer", "warez", "torrent",
+                "no-cd", "nocd", "fitgirl", "dodi", "codex", "skidrow", "elamigos", "xatab", "razor1911")
+UNSAFE_RE = re.compile(r"\b(%s|no ?cd)\b" % "|".join(re.escape(w) for w in UNSAFE_WORDS), re.I)
+UNSAFE_QUERY = " AND -title:(%s)" % " OR ".join(UNSAFE_WORDS)
 # Where the Archive view finds games: each source is one archive.org search. The first is the
 # collection gom was made for; the others gather Linux games uploaded anywhere else on the site.
-# Items that turn up in several sources are listed once.
+# The Windows sources list game demos (publishers gave them away) and games tagged freeware;
+# gom runs them with Wine in its sandbox. Items that turn up in several sources are listed once.
 SOURCES = (
     {"id": "phoenix", "name": "PhoeNix Games Lab", "query": "collection:" + ARCHIVE_COLLECTION},
     {"id": "gog", "name": "GOG uploads", "query": "(title:(gog) AND title:(linux)) AND mediatype:software"},
@@ -969,6 +979,12 @@ SOURCES = (
     {"id": "tagged", "name": "Tagged as Linux games",
      "query": '(subject:("linux game" OR "linux games" OR "linux gaming") OR '
               'title:("native linux" OR "linux native")) AND mediatype:software'},
+    {"id": "win-demos", "name": "Windows game demos", "os": "windows",
+     "query": "subject:(demo OR demos) AND subject:(windows OR pc) AND subject:(game OR games) "
+              "AND mediatype:software" + UNSAFE_QUERY},
+    {"id": "win-freeware", "name": "Windows freeware games", "os": "windows",
+     "query": "subject:(freeware) AND subject:(windows) AND subject:(game OR games) "
+              "AND mediatype:software" + UNSAFE_QUERY},
 )
 SOURCE_LIMIT = 3000                 # items per source: a grid of more is no use to anybody
 MIN_ITEM_SIZE = 256 * 1024          # smaller items are links, scripts or empty uploads, not games
@@ -1601,7 +1617,7 @@ class Cancelled(Exception):
 def ia_title(raw):
     """'Trine 2 (v2.01 build 425) [Linux, GOG, Archive]' -> ('Trine 2', 'v2.01 build 425', ['GOG', 'Archive']).
     A bracket without a digit is a tag, not a version: 'Dusk (GOG Linux version)' -> tag 'GOG'."""
-    raw = re.sub(r"\.(7z|zip|tar(\.\w+)?|tgz|txz|sh|run)$", "", raw.strip(), flags=re.I)
+    raw = re.sub(r"\.(7z|zip|rar|iso|exe|tar(\.\w+)?|tgz|txz|sh|run)$", "", raw.strip(), flags=re.I)
     tags = []
     for grp in re.findall(r"\[([^\]]*)\]", raw):
         tags += [t.strip(" _") for t in grp.split(",") if t.strip(" _") and t.strip(" _").lower() != "linux"]
@@ -1626,7 +1642,8 @@ def tidy_name(name):
     """'Unreal II (GOG version) for Linux' -> 'Unreal II'; an identifier used as a title,
     'hollow-knight-linux-gog-phoenix-games-lab' or 'game-Hotline_Miami_', -> 'Hollow Knight', 'Hotline Miami'."""
     name = re.sub(r"\s*\([^)]*\b(linux|gog|version|port|native)\b[^)]*\)", " ", name, flags=re.I)
-    name = re.sub(r"\s*[-–—:]?\s*\b(for linux|linux native|native linux|gog linux|linux)\s*$", "", name.strip(),
+    name = re.sub(r"\s*[-–—:]?\s*\b(for linux|linux native|native linux|gog linux|linux|for windows)\s*$", "",
+                  name.strip(),
                   flags=re.I)
     if " " not in name.strip() and re.search(r"[-_]", name):
         words = [w for w in re.split(r"[-_]+", name) if w and w.lower() not in NOISE_WORDS]
@@ -1674,7 +1691,7 @@ def source_from_text(text):
     return text
 
 
-def fetch_catalog(query, limit=SOURCE_LIMIT):
+def fetch_catalog(query, limit=SOURCE_LIMIT, os_name="linux"):
     q = urllib.parse.urlencode([("q", query)] +
                                [("fl[]", f) for f in ("identifier", "title", "item_size", "downloads",
                                                       "publicdate")] +
@@ -1689,8 +1706,10 @@ def fetch_catalog(query, limit=SOURCE_LIMIT):
         raw = re.sub(r"\s+", " ", raw).strip()
         if raw.startswith("["):                  # "[How To] ..." guides, not games
             continue
-        if OTHER_OS_RE.search(raw) and "linux" not in raw.lower():
+        if os_name == "linux" and OTHER_OS_RE.search(raw) and "linux" not in raw.lower():
             continue                             # "Frozen Bubble (Windows port)"
+        if UNSAFE_RE.search(raw):
+            continue
         size = to_int(d.get("item_size"))
         if size < MIN_ITEM_SIZE:
             continue
@@ -1795,7 +1814,7 @@ def merge_catalog(entries, sources):
         for item in e["items"]:
             have = by_id.get(item["id"])
             if have is None:
-                have = by_id[item["id"]] = dict(item, src=[])
+                have = by_id[item["id"]] = dict(item, src=[], os=s.get("os", "linux"))
                 have.setdefault("kind", item_kind(have.get("title") or ""))
                 out.append(have)
             have["src"].append(s["id"])
@@ -1810,7 +1829,7 @@ def ia_file_url(ident, name):
     return "%s/download/%s/%s" % (ARCHIVE_URL, ident, urllib.parse.quote(name))
 
 
-def payload_candidates(files, kind="game"):
+def payload_candidates(files, kind="game", os_name="linux"):
     """Downloads that hold the game or something for it, biggest first, each with the role
     payload_role guesses for it. Screenshots, metadata and old versions (in old/ folders)
     are left out."""
@@ -1818,7 +1837,7 @@ def payload_candidates(files, kind="game"):
     for f in files:
         name = f.get("name") or ""
         low = name.lower()
-        if f.get("source") != "original" or not low.endswith(PAYLOAD_EXT):
+        if f.get("source") != "original" or not low.endswith(WINDOWS_EXT if os_name == "windows" else PAYLOAD_EXT):
             continue
         if re.search(r"(^|/)(old|older|backup)/", low) or low.startswith("images/"):
             continue
@@ -2479,7 +2498,7 @@ def extract_7z(path, dest, cancelled):
     if not exe:
         raise ValueError("7z is not installed (Void: 7zip)")
     cage_check()
-    inside = CAGE_IN + ".7z"
+    inside = CAGE_IN + os.path.splitext(path)[1].lower()     # 7z picks the format by it
     listing = subprocess.run(caged([exe, "l", "-slt", "-ba", inside], ro=[(path, inside)]),
                              capture_output=True, text=True, errors="replace", check=False)
     if listing.returncode != 0:
@@ -2606,6 +2625,11 @@ def _unpack(path, dest, cancelled):
         return "zip", extract_zip(path, dest, ("",), cancelled)
     if low.endswith(".7z"):
         return "7z", extract_7z(path, dest, cancelled)
+    if low.endswith((".rar", ".iso")):
+        return low[-3:], extract_7z(path, dest, cancelled)
+    if low.endswith(".exe"):        # a Windows program: Wine runs it later, inside gom
+        shutil.copy2(path, os.path.join(dest, os.path.basename(path)))
+        return "exe", 0
     if low.endswith(".tar.zst"):
         with open(path, "rb") as f:
             cage_check()
@@ -5949,7 +5973,7 @@ class Shelf(Gtk.Window):
                            if f.get("source") == "original" and "screenshot" in (f.get("name") or "").lower()
                            and (f.get("name") or "").lower().endswith((".jpg", ".jpeg", ".png", ".webp")))
             files, gone = drop_damaged(ident, res["files"], load_damaged())
-            payloads = payload_candidates(files, item.get("kind", "game"))
+            payloads = payload_candidates(files, item.get("kind", "game"), item.get("os", "linux"))
             self.ia_meta[ident] = {"payloads": payloads, "peeking": 0, "damaged": gone,
                                    "description": strip_html(str(desc)), "logo": logo_file(res["files"]),
                                    "shots": shots[:3]}

@@ -621,6 +621,71 @@ class Sources(unittest.TestCase):
                            ("Machinarium Soundtrack", "extras"), ("The Hitchhiker's Guide", "game")):
             self.assertEqual(shelf.item_kind(name), kind, name)
 
+    def test_windows_sources(self):
+        win = [s for s in shelf.SOURCES if s.get("os") == "windows"]
+        self.assertEqual([s["id"] for s in win], ["win-demos", "win-freeware"])
+        for s in win:
+            self.assertIn("-title:(crack", s["query"])
+        self.assertTrue(all(s.get("os", "linux") == "linux" for s in shelf.SOURCES if s not in win))
+
+    def test_windows_fetch_keeps_windows_and_drops_cracks(self):
+        docs = [{"identifier": "a", "title": "Max Payne 2 Demo (Windows)", "item_size": 9 << 20},
+                {"identifier": "b", "title": "Half-Life 2 Demo", "item_size": 9 << 20},
+                {"identifier": "c", "title": "Some Game + Crack", "item_size": 9 << 20},
+                {"identifier": "d", "title": "Other Game [FitGirl Repack]", "item_size": 9 << 20},
+                {"identifier": "e", "title": "Game Trainer +12", "item_size": 9 << 20},
+                {"identifier": "f", "title": "Old Game No-CD patch", "item_size": 9 << 20}]
+        orig = shelf.http_get
+        shelf.http_get = lambda url, limit, want_image=False: json.dumps({"response": {"docs": docs}}).encode()
+        try:
+            win = shelf.fetch_catalog("q", os_name="windows")
+            lin = shelf.fetch_catalog("q")
+        finally:
+            shelf.http_get = orig
+        self.assertEqual([i["id"] for i in win], ["a", "b"])
+        self.assertEqual(win[0]["title"], "Max Payne 2 Demo")
+        self.assertEqual([i["id"] for i in lin], ["b"])
+        entries = {"w": {"query": "qw", "fetched": 1.0, "items": win}, "l": {"query": "ql", "fetched": 1.0,
+                                                                          "items": [{"id": "x", "title": "X"}]}}
+        merged = shelf.merge_catalog(entries, [{"id": "l", "name": "L", "query": "ql"},
+                                               {"id": "w", "name": "W", "query": "qw", "os": "windows"}])
+        self.assertEqual([(i["id"], i["os"]) for i in merged], [("x", "linux"), ("a", "windows"), ("b", "windows")])
+
+    def test_windows_titles(self):
+        self.assertEqual(shelf.ia_title("Max Payne 2 Demo (Windows)"), ("Max Payne 2 Demo", "", ["Windows"]))
+        self.assertEqual(shelf.ia_title("Doom Wars for Windows")[0], "Doom Wars")
+        self.assertEqual(shelf.ia_title("Doom Wars [PC].zip"), ("Doom Wars", "", ["PC"]))
+
+    def test_windows_payloads(self):
+        files = [{"name": "Demo.iso", "size": "900", "source": "original"},
+                 {"name": "game.exe", "size": "50", "source": "original"},
+                 {"name": "patch.rar", "size": "10", "source": "original"},
+                 {"name": "data.zip", "size": "5", "source": "original"}]
+        self.assertEqual([f["name"] for f in shelf.payload_candidates(files, os_name="windows")],
+                         ["Demo.iso", "game.exe", "patch.rar", "data.zip"])
+        self.assertEqual([f["name"] for f in shelf.payload_candidates(files)], ["data.zip"])
+
+    def test_windows_program_is_kept_as_it_is(self):
+        exe = os.path.join(TMP, "Tiny Game.exe")
+        with open(exe, "wb") as f:
+            f.write(b"MZ" + bytes(200))
+        dest = mkdir("exe-out")
+        self.assertEqual(shelf.unpack(exe, dest, lambda: False), ("exe", 0))
+        with open(os.path.join(dest, "Tiny Game.exe"), "rb") as f:
+            self.assertEqual(f.read(2), b"MZ")
+
+    def test_iso_is_unpacked_in_the_cage(self):
+        if not shutil.which("7z") or not shutil.which("xorriso"):
+            self.skipTest("needs 7z and xorriso")
+        src = mkdir("iso-src", "CD")
+        with open(os.path.join(src, "SETUP.EXE"), "wb") as f:
+            f.write(b"MZ" + bytes(100))
+        iso = os.path.join(TMP, "cd.iso")
+        subprocess.run(["xorriso", "-as", "mkisofs", "-quiet", "-J", "-o", iso, src], capture_output=True, check=True)
+        dest = mkdir("iso-out")
+        self.assertEqual(shelf.unpack(iso, dest, lambda: False)[0], "iso")
+        self.assertTrue(os.path.isfile(os.path.join(dest, "SETUP.EXE")))
+
     def test_what_the_user_types(self):
         self.assertEqual(shelf.source_from_text("https://archive.org/details/linux-games?tab=about"),
                          "collection:linux-games OR identifier:linux-games")
@@ -677,7 +742,7 @@ class Sources(unittest.TestCase):
         settings = {"sources": {"gog": False, "u1": True},
                     "custom_sources": [{"id": "u1", "name": "Mine", "query": "collection:mine"}, {"id": "bad"}]}
         ids = [s["id"] for s in shelf.enabled_sources(settings)]
-        self.assertEqual(ids, ["phoenix", "rulez", "tagged", "u1"])
+        self.assertEqual(ids, ["phoenix", "rulez", "tagged", "win-demos", "win-freeware", "u1"])
 
 
 class Roles(unittest.TestCase):

@@ -41,7 +41,10 @@ shelf --run "$(shelf --list | dmenu -i -p play)"   # play time is counted here t
   out, because a game sees every file next to it: give each one its own folder.
 - **Archive:** the *Archive* view lists Linux games on archive.org from several sources: the
   PhoeNix Games Lab collection gom was made for, GOG and LinuxRuleZ! uploads, and items tagged
-  as Linux games. *From* shows one source at a time; *Archive sources…* in the menu turns them
+  as Linux games. Two Windows sources list game demos and games tagged freeware; gom runs them
+  with Wine in its sandbox. No source lists titles that name cracks, repacks, keygens, trainers or
+  warez groups: third parties altered those programs, the usual way malware travels with games.
+  *From* shows one source at a time; *Archive sources…* in the menu turns them
   on and off and adds your own (an archive.org link, an item or collection name, or search
   words). An item found by several sources is listed once. Guides, uploads for other systems and
   tiny items are left out. Pictures come straight from archive.org into memory and are never
@@ -50,10 +53,10 @@ shelf --run "$(shelf --list | dmenu -i -p play)"   # play time is counted here t
   from it: GOG installers are unzipped (the big files they keep in pieces are joined, the job
   their post-install script would do), LinuxRuleZ! installers have their embedded `tar.zst` read
   out, installers bundled in an archive (a game's installer with its DLC installers) are
-  unpacked the same way, the DLC over the game, and `.tar`, `.zip` and `.7z` archives are
+  unpacked the same way, the DLC over the game, and `.tar`, `.zip`, `.7z`, `.rar` and `.iso` archives are
   unpacked with checks against paths and links that point outside, and against the archive's own
   checksums. Programs that come out without their executable bit (GOG keeps some so) get it. An
-  installer shelf can't read is kept as is and runs in the sandbox on the first start. Removing
+  installer shelf can't read, and a Windows `.exe`, is kept as is and runs in the sandbox on the first start. Removing
   such a game from the shelf can delete its folder too.
 - **Not every download is a game:** an archive item often holds DLC, mods, translations,
   libraries, soundtracks or artbooks next to the game, one installer per language, or several
