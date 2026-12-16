@@ -44,6 +44,18 @@ def put_elf(path):
     os.chmod(path, 0o755)
 
 
+def put_pe(path):
+    """A minimal Windows program header, enough for gom to take it for a game."""
+    head = bytearray(256)
+    head[:2] = b"MZ"
+    struct.pack_into("<I", head, 60, 128)
+    struct.pack_into("<4sH", head, 128, b"PE\0\0", 0x14c)
+    struct.pack_into("<H", head, 150, 0x102)
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    with open(path, "wb") as f:
+        f.write(head)
+
+
 def put_script(path, body="echo hi\n"):
     with open(path, "w") as f:
         f.write("#!/bin/sh\n" + body)
@@ -276,6 +288,34 @@ class GomTests(unittest.TestCase):
                                               {os.path.join(both, "game"): "Both"})
         from_folder = [c["title"] for c in found if not c["note"].startswith("from gom profile")]
         self.assertEqual((from_folder, skipped), (["Only"], 1))
+
+    def test_windows_setup_programs_are_installers(self):
+        for name, want in (("setup.exe", True), ("Setup_Game_1.0.exe", True), ("INSTALL.EXE", True),
+                           ("autorun.exe", True), ("GameInstaller.exe", True), ("Game.exe", False),
+                           ("settings.exe", False)):
+            self.assertEqual(shelf.is_installer(os.path.join(TMP, name)), want, name)
+
+    @needs_gom
+    def test_cd_with_only_a_setup_program(self):
+        cd = mkdir("wincd", "Old Game")
+        put_pe(os.path.join(cd, "SETUP.EXE"))
+        put_pe(os.path.join(cd, "AUTORUN.EXE"))
+        path, note = shelf.find_game(self.gom, cd)
+        self.assertEqual(os.path.dirname(path), cd)
+        self.assertIn("installer", note)
+
+    @needs_gom
+    def test_games_installed_on_the_wine_drive(self):
+        drive = os.path.join(shelf.GOM_DATA, "Old_Game", "home", ".wine", "drive_c")
+        put_pe(os.path.join(drive, "Program Files (x86)", "Big Publisher", "Old Game", "OldGame.exe"))
+        put_pe(os.path.join(drive, "Program Files", "Internet Explorer", "iexplore.exe"))
+        put_pe(os.path.join(drive, "Program Files (x86)", "Windows NT", "Accessories", "wordpad.exe"))
+        put_pe(os.path.join(drive, "Games", "Pinball", "pinball.exe"))
+        found, _s, _l = shelf.scan_games(self.gom, None, {})
+        mine = sorted(c["path"] for c in found if c["profile"] == "Old_Game")
+        self.assertEqual(mine, [os.path.join(drive, "Games", "Pinball"),
+                                os.path.join(drive, "Program Files (x86)", "Big Publisher", "Old Game")])
+        shutil.rmtree(os.path.join(shelf.GOM_DATA, "Old_Game"))
 
     @needs_gom
     def test_64_bit_folder_first(self):
@@ -1431,6 +1471,26 @@ class RunHere(unittest.TestCase):
                                                          gpu_score=None), 100)
         self.assertEqual(soft["level"], 1)
         self.assertIn("draws in software", " ".join(t for _m, t in soft["lines"]))
+
+    def test_windows_items_use_windows_requirements(self):
+        details = {"7": {"success": True, "data": {
+            "name": "W", "release_date": {"date": "2004"}, "platforms": {"linux": True},
+            "linux_requirements": {"minimum": DC_MIN}, "pc_requirements": {"minimum": DC_REC}}}}
+
+        def get(url, limit):
+            if "/api/appdetails" in url:
+                return json.dumps(details).encode()
+            raise OSError("offline")
+        search = lambda term: [("W", 7)]   # noqa: E731
+        self.assertEqual(shelf.steam_report("W", get, search, os_name="windows")["reqs"]["which"], "windows")
+        self.assertEqual(shelf.steam_report("W", get, search)["reqs"]["which"], "linux")
+        rep = self.report(DC_MIN)
+        rep["reqs"]["which"] = "windows"
+        words = " ".join(t for _b, t in shelf.fit_report(rep, IRIS, 100, os_name="windows")["lines"])
+        self.assertIn("Wine", words)
+        self.assertNotIn("Linux version", words)
+        words = " ".join(t for _b, t in shelf.fit_report(rep, IRIS, 100)["lines"])
+        self.assertIn("Linux version", words)
 
     def test_reports_are_kept_for_a_while(self):
         now = 1_000_000_000

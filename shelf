@@ -463,14 +463,30 @@ def gom_profiles():
         return []
 
 
+# Folders Wine makes on drive C: itself; a game is never one of them.
+WINE_OWN_DIRS = {"windows", "users", "programdata", "program files", "program files (x86)", "common files",
+                 "internet explorer", "windows media player", "windows nt"}
+
+
 def profile_dirs(profile):
-    """Visible top-level folders in a profile's private home (where installers put games)."""
+    """Where installers put games in a profile's private home, relative to it: its visible
+    top-level folders and, for Windows installers, the folders on the Wine drive C: and in
+    its Program Files folders. Wine's own folders are left out."""
     home = os.path.join(GOM_DATA, profile, "home")
-    try:
-        return {d for d in os.listdir(home)
-                if not d.startswith(".") and os.path.isdir(os.path.join(home, d))}
-    except OSError:
-        return set()
+
+    def subdirs(rel):
+        try:
+            names = os.listdir(os.path.join(home, rel))
+        except OSError:
+            return []
+        return [os.path.join(rel, d) for d in names if not d.startswith(".")
+                and os.path.isdir(os.path.join(home, rel, d)) and not os.path.islink(os.path.join(home, rel, d))]
+
+    out = set(subdirs(""))
+    drive = os.path.join(".wine", "drive_c")
+    for rel in (drive, os.path.join(drive, "Program Files"), os.path.join(drive, "Program Files (x86)")):
+        out.update(d for d in subdirs(rel) if os.path.basename(d).lower() not in WINE_OWN_DIRS)
+    return out
 
 
 def find_terminal():
@@ -1336,9 +1352,10 @@ def steam_forum(page):
     return out
 
 
-def steam_report(title, get=None, search=None):
+def steam_report(title, get=None, search=None, os_name="linux"):
     """Everything shelf shows about TITLE from Steam, or {"none": reason}. Network errors go up
-    to the caller: an unreachable Steam is not 'not on Steam'."""
+    to the caller: an unreachable Steam is not 'not on Steam'. OS_NAME is the system the
+    download is for: a Windows game runs through Wine, so its Windows requirements count."""
     get = get or (lambda url, limit: http_get(url, limit))
     found = steam_find(title, search)
     if not found:
@@ -1349,7 +1366,8 @@ def steam_report(title, get=None, search=None):
     if not data:
         return {"none": "Steam has no store page for it", "appid": appid, "name": name}
     reqs = {"which": None, "minimum": [], "recommended": []}
-    for which, key in (("linux", "linux_requirements"), ("windows", "pc_requirements")):
+    order = (("linux", "linux_requirements"), ("windows", "pc_requirements"))
+    for which, key in (order[::-1] if os_name == "windows" else order):
         block = data.get(key)
         if isinstance(block, dict):
             low, high = req_fields(block.get("minimum")), req_fields(block.get("recommended"))
@@ -1358,7 +1376,7 @@ def steam_report(title, get=None, search=None):
                 break
     year = re.search(r"\b(19|20)\d\d\b", (data.get("release_date") or {}).get("date") or "")
     report = {"appid": appid, "name": data.get("name") or name, "year": int(year.group(0)) if year else None,
-              "linux": bool((data.get("platforms") or {}).get("linux")), "reqs": reqs}
+              "linux": bool((data.get("platforms") or {}).get("linux")), "reqs": reqs, "os": os_name}
     try:
         hist = json.loads(get("%s/appreviewhistogram/%d?l=english&review_score_preference=0"
                               % (STEAM_STORE, appid), 2 << 20))
@@ -1439,11 +1457,11 @@ def save_report(ident, report, now=None):
         os.replace(tmp, REPORTS)
 
 
-def item_report(ident, title):
+def item_report(ident, title, os_name="linux"):
     """The report for an archive item: from the cache, or looked up and kept."""
     report = cached_report(ident)
     if report is None:
-        report = steam_report(title)
+        report = steam_report(title, os_name=os_name)
         save_report(ident, report)
     return report
 
@@ -1500,7 +1518,7 @@ def short_gpu(name):
     return re.sub(r"\s+", " ", t).strip() or "this computer's graphics"
 
 
-def fit_report(report, host, free_gb=None):
+def fit_report(report, host, free_gb=None, os_name=None):
     """The guess under the Install button: {"level": 0-4 or None, "headline", "lines": [(mark, text)]}.
     mark is ✓ (fine), ✗ (blocks), ~ (weak), • (a note)."""
     reqs = report.get("reqs") or {}
@@ -1605,7 +1623,9 @@ def fit_report(report, host, free_gb=None):
             headline += ": Steam lists no requirements"
     else:
         headline = FIT_HEADLINES[level] + (": " + ", ".join(fails) if fails else "")
-    if reqs.get("which") == "windows":
+    if (os_name or report.get("os")) == "windows":
+        lines.append(("•", "Runs through Wine in the sandbox: allow some headroom over the requirements"))
+    elif reqs.get("which") == "windows":
         lines.append(("•", "Steam lists only Windows requirements; the Linux version is usually similar"))
     return {"level": level, "headline": headline, "lines": lines}
 
@@ -4759,9 +4779,15 @@ class GameDialog(Gtk.Dialog):
 
 
 def is_installer(path):
-    """Launch scripts are small; self-extracting installers (GOG, makeself) are megabytes."""
+    """Launch scripts are small; self-extracting installers (GOG, makeself) are megabytes.
+    Windows setup programs and CD menus go by their names (setup.exe, setup_game_1.0.exe,
+    install.exe, autorun.exe, GameInstaller.exe)."""
+    name = os.path.basename(path).lower()
+    if name.endswith(".exe"):
+        return bool(re.search(r"(^|[^a-z])(setup|install|installer|autorun)([^a-z]|$)", name[:-4])
+                    or name.endswith("installer.exe"))
     try:
-        return path.lower().endswith((".sh", ".run")) and os.path.getsize(path) > 1 << 20
+        return name.endswith((".sh", ".run")) and os.path.getsize(path) > 1 << 20
     except OSError:
         return False
 
@@ -4852,9 +4878,10 @@ def scan_games(gom, folder, taken, paths=None):
         if remembered and os.path.exists(remembered):
             add(remembered, "from gom profile %s" % p, profile=p, title=clean_title(p))
         for d in sorted(profile_dirs(p)):
-            home_game = os.path.join(GOM_DATA, p, "home", d)
-            if gom_launchers(gom, home_game)[0] in ("ok", "choose"):
-                add(home_game, "installed into gom profile %s" % p, profile=p)
+            # find_game also looks inside publisher folders (Program Files/Publisher/Game)
+            hit = find_game(gom, os.path.join(GOM_DATA, p, "home", d), budget=6)
+            if hit and not is_installer(hit[0]):
+                add(hit[0], "installed into gom profile %s" % p, profile=p)
     return found, skipped, loose
 
 
@@ -5936,7 +5963,8 @@ class Shelf(Gtk.Window):
             self.reports[ident] = cached_report(ident) or {"offline": True}
             return
         self.reports[ident] = "loading"
-        spawn(item_report, lambda res, err, i=ident: self.got_report(i, res, err), ident, item["title"])
+        spawn(item_report, lambda res, err, i=ident: self.got_report(i, res, err), ident, item["title"],
+              item.get("os", "linux"))
 
     def got_host(self, res):
         self.host = res or {}
@@ -6274,6 +6302,10 @@ class Shelf(Gtk.Window):
         if res["kind"] == "installer":
             self.say("%s is in your library. Its download is an installer shelf cannot unpack, so "
                      "starting it runs the installer in the sandbox first.%s" % (g["title"], notes), 20)
+        elif is_installer(res["path"]):     # a CD image or a folder with only a setup program
+            self.say("%s is in your library. Its download holds a setup program, so starting it runs "
+                     "the setup in the sandbox first; afterwards shelf offers to start the installed game.%s"
+                     % (g["title"], notes), 20)
         else:
             more = len(res["added"]) - 1
             self.say("%s is installed in %s and waiting in your library%s.%s"

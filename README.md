@@ -38,7 +38,10 @@ shelf --run "$(shelf --list | dmenu -i -p play)"   # play time is counted here t
 
 - **Import:** point it at a folder such as `~/Games` and every subfolder gom can start becomes a
   game. An installed game wins over the installer lying next to it. Loose installers are left
-  out, because a game sees every file next to it: give each one its own folder.
+  out, because a game sees every file next to it: give each one its own folder. Games that an
+  installer put into a gom profile are found too, also on the profile's Wine drive C: (in
+  `Program Files`, inside a publisher folder). Windows setup programs (`setup.exe`,
+  `autorun.exe`…) count as installers.
 - **Archive:** the *Archive* view lists Linux games on archive.org from several sources: the
   PhoeNix Games Lab collection gom was made for, GOG and LinuxRuleZ! uploads, and items tagged
   as Linux games. Two Windows sources list game demos and games tagged freeware; gom runs them
@@ -74,7 +77,8 @@ shelf --run "$(shelf --list | dmenu -i -p play)"   # play time is counted here t
   and leaves it out from then on, until a new upload replaces it. A damaged add-on doesn't stop
   its game from being installed; nothing half-unpacked is left in a game's folder.
 - **Will it run here?** For an archive game, shelf finds it on the Steam store (only the title is
-  sent) and shows its minimum and recommended requirements, Linux ones when Steam has them.
+  sent) and shows its minimum and recommended requirements, Linux ones when Steam has them
+  (Windows ones for a Windows download, which runs through Wine).
   Under the *Install* button it guesses how well the game runs on this computer, from four
   levels (*Runs well*, *Should run fine*, *Playable on lower settings*, *May be too slow*) or
   *Will not run* when memory, free disk space or the OpenGL version falls short. Each reason
